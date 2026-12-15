@@ -73,6 +73,7 @@ store.db.close()
     def test_terminal_does_not_report_stopped_worker_online(self):
         now=time.time();data={'heartbeat':{'time':now},'sensor_health':{},'response_worker':{'time':now,'status':'stopped'}}
         text='\n'.join(console.render(data,120,30,now=now))
-        self.assertIn('Response: CHECK WORKER',text)
+        self.assertIn('CHECK WORKER',text);self.assertNotIn('WORKER ONLINE',text)
         data['response_worker']['status']='idle'
-        self.assertIn('Response: ONLINE','\n'.join(console.render(data,120,30,now=now)))
+        text='\n'.join(console.render(data,120,30,now=now))
+        self.assertIn('WORKER ONLINE',text);self.assertNotIn('CHECK WORKER',text)

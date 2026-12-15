@@ -7,79 +7,124 @@ This repository contains an intentionally vulnerable application for an **isolat
 
 ## Terminal gallery
 
-The gallery was refreshed on **2026-10-14**. All six views use the same shields, separators and color scheme. Overview, events, chain and sources are rendered by the current console from selected real VM test data recorded on October 14. The event panels replay normalized events retained in that incident because the live event window had already advanced. Response history and review show archived terminal frames from October 13; their layout remains current. These are recorded examples, not the present state of a running VM.
+The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KPI tiles with sparklines and gauges, framed panels with scroll indicators, colored status pills and a new chart view. Every image below is rendered by the current console from the **built-in synthetic demo dataset** (`console.py --demo`). The addresses are documentation ranges and the identifiers are invented; these frames are not recordings of a host and say nothing about a running VM. Earlier galleries showed recorded VM test frames in the previous layout; they remain in the repository history.
 
 | Key | View | What it shows |
 | --- | --- | --- |
-| `1` | Overview | Event stream alongside assessments, worker health and model budget. |
-| `2` | Events | Normalized observations from the configured collectors. |
-| `3` | Assessments | Incident summaries and recorded response outcomes. |
+| `1` | Overview | KPI tiles, loss counters and case timings above the event stream and assessments. |
+| `2` | Events | Normalized observations from the configured collectors, one row per event on wide terminals. |
+| `3` | Assessments | Incident cards with summaries, signals and recorded response outcomes. |
 | `4` | Incident chain | Chronological evidence, explicit links and the response gate. |
-| `5` | Source Health | Coverage gaps, discovered services, source availability and parser diagnostics. |
+| `5` | Source Health | Collector table, coverage gaps, discovered services and parser diagnostics. |
 | `6` | Response History | Recorded containment and rollback outcomes. |
 | `7` | Review Required | Uncertain operations, refused rollback and failed assessments. |
 | `8` | Analysis Queue | Full bounded backlog, wait reasons and response timing limits. |
+| `9` | Insights | Activity histogram, events by sensor and kind, case mix, last-case latency and model budget. |
 
 **Overview — collection, analysis and operational health in one terminal.**
 
-![AEGIS overview with events, assessment state and model budget](aegis/assets/overview.png)
+![AEGIS overview with KPI tiles, event stream and assessment cards](aegis/assets/console-overview.png)
+
+**Insights [9] — charts over the loaded snapshot.** The counts are descriptive; they are not detections and never authorize a response.
+
+![AEGIS insights view with activity histogram, sensor totals, latency breakdown and model budget](aegis/assets/console-insights.png)
+
+**Incident chain [4] — evidence, links and the response gate.** Verified links, attribution and context-only links are labelled separately.
+
+![AEGIS incident chain with numbered evidence, verified links and the response gate](aegis/assets/console-chain.png)
 
 <details>
-<summary><strong>Event stream [2]</strong> — normalized application observations</summary>
+<summary><strong>Event stream [2]</strong> — normalized observations</summary>
 
-![AEGIS event stream from an independent application test](aegis/assets/events.png)
-
-</details>
-
-**Independent application demo — recorded November 22.** The terminal frame below is rendered from the agent's actual test output: five failed logins, a reported success and an in-memory account creation. The application records are untrusted context, and this collector-only run did not invoke the model or authorize a defense.
-
-![AEGIS recorded terminal output showing an independent application login chain](aegis/assets/application-chain-2026-11-22.png)
-
-<details>
-<summary><strong>Incident chain [4]</strong> — evidence links and response gate</summary>
-
-Shared request/session identifiers provide application-reported context. This test case received no model verdict because the ordinary-analysis budget was reserved; containment was withheld and manual review was required.
-
-![AEGIS incident chain with context links and containment withheld](aegis/assets/application-chain.png)
+![AEGIS event table with time, source, subject and observation columns](aegis/assets/console-events.png)
 
 </details>
 
 <details>
-<summary><strong>Source Health [5]</strong> — system coverage and independent application adapters</summary>
+<summary><strong>Assessments [3]</strong> — incident cards and response outcomes</summary>
 
-Recorded during the November 22 Observe pilot. The collector was running and the local application adapters were quiet between requests. This pilot used a separate data store; an earlier SSH-journal gap in the original lab history was retained, not cleared. The model shows `8/4` because eight calls had already been reserved earlier in that clock hour before the limit was lowered to four; no new call is made until the counter resets. The backlog is visible and this frame is not evidence of a latency SLA.
+![AEGIS assessment cards with status pills and verified actions](aegis/assets/console-cases.png)
 
-![AEGIS source health during the Observe pilot](aegis/assets/source-health-2026-11-22.png)
+</details>
 
-Current coverage frame recorded on October 17 after release acceptance. The isolated demo uses Enforce; an ordinary installation defaults to Observe. The model reached its 30-call ordinary-analysis allowance, preserving ten calls for response-eligible chains. Collection continued without reported audit loss.
+<details>
+<summary><strong>Source Health [5]</strong> — collectors and coverage</summary>
 
-![AEGIS current source health, policy and model budget](aegis/assets/source-health-current.png)
+`QUIET` means the collector is alive, not that the source is disconnected. A loaded watch or a live collector is not proof that every application emits logs.
 
-The older adapter-focused frame below was recorded after a collector restart; its zero counters refer to that collector session.
-
-![AEGIS source coverage and JSONL/access-log adapters](aegis/assets/application-sources.png)
+![AEGIS source health with collector table and coverage check](aegis/assets/console-sources.png)
 
 </details>
 
 <details>
 <summary><strong>Response History [6]</strong> — containment and rollback outcomes</summary>
 
-Recorded test receipts include restored and contained states. They do not certify the current state of a host or firewall rule.
+Receipts show recorded states. They do not certify the current state of a host or firewall rule.
 
-![AEGIS response history with recorded containment and rollback results](aegis/assets/response-history.png)
+![AEGIS response history with contained, restored and review-required receipts](aegis/assets/console-responses.png)
 
 </details>
 
 <details>
 <summary><strong>Review Required [7]</strong> — operations needing an administrator</summary>
 
-Uncertain rollback and identity conflicts require inspection. This screen is read-only; rollback remains a separate root-only operation.
+This screen is read-only; rollback remains a separate root-only operation.
 
-![AEGIS review queue for uncertain operations and refused rollback](aegis/assets/review-required.png)
+![AEGIS review queue for uncertain operations and failed assessments](aegis/assets/console-review.png)
 
 </details>
 
-Yellow marks suspicious activity or uncertainty, red marks errors and review items, and blue marks recorded defense/rollback outcomes. The header stays fixed while content refreshes. Use `j`/`k` to scroll detail views and `n`/`p` to select an incident in the chain view.
+<details>
+<summary><strong>Analysis Queue [8]</strong> — bounded backlog</summary>
+
+![AEGIS analysis queue with wait reason and expiry](aegis/assets/console-queue.png)
+
+</details>
+
+<details>
+<summary><strong>Themes</strong> — <code>ember</code> and <code>matrix</code></summary>
+
+![AEGIS overview in the ember theme](aegis/assets/console-theme-ember.png)
+
+![AEGIS insights in the matrix theme](aegis/assets/console-theme-matrix.png)
+
+</details>
+
+Yellow marks suspicious activity or uncertainty, red marks errors and review items, blue marks recorded defense/rollback outcomes and green marks collectors and workers reporting normally. The header and tab bar stay fixed while content refreshes.
+
+### Console controls
+
+| Key | Action |
+| --- | --- |
+| `1`–`9`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
+| `j` `k`, arrows, `PgUp` `PgDn`, `g` `G` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
+| `n` `p` | Select the next or previous incident in the chain view. |
+| `/` | Filter the event and case panels by text (`Enter` applies, `Esc` clears). |
+| `f` | Cycle the severity filter: all, suspicious and above, errors only. |
+| `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
+| `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
+
+The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
+
+| Option | Effect |
+| --- | --- |
+| `--demo` | Render the synthetic dataset. Reads no database and no host state; useful for trying the console or taking screenshots. |
+| `--view NAME` | Open a view directly (`overview`, `events`, `cases`, `chain`, `sources`, `responses`, `review`, `queue`, `insights`); with `--snapshot`, print one frame of it. |
+| `--insights` | Open the chart view; with `--snapshot`, print the full chart report. |
+| `--theme NAME` | Select a theme (also `AEGIS_THEME`). `mono` uses only bold, dim and reverse video. |
+| `--color auto\|always\|never` | Color for `--snapshot` output. The live console honors `NO_COLOR` and uses 24-bit color when `COLORTERM` announces it, otherwise the 256-color palette. |
+| `--ascii` | Replace box-drawing and block characters with ASCII. Selected automatically when the output encoding is not UTF-8. |
+| `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
+
+```bash
+python3 aegis/console.py --demo
+```
+
+```bash
+python3 aegis/console.py --demo --export-html console.html --width 124 --height 40
+```
+
+The gallery images are screenshots of that exported page in a headless browser. On an installed host, `watch.sh` accepts the same options, for example `./aegis/watch.sh --view insights`. An HTML export of real data contains the same case text as the terminal; treat the file as you would the terminal output.
 
 ## How it works
 
@@ -303,7 +348,7 @@ sudo bash aegis/install.sh  # agent only
 ./aegis/watch.sh
 ```
 
-`watch.sh` opens the live console; `watch.sh --snapshot` prints one frame. Press `1` for both panels, `2` for events, `3` for cases, space to pause the display, and `q` to quit. Closing the console does not stop detection. The agent services are `defense-agent`, `defense-response`, `defense-executor` and `defense-agent-ai`. The default installation does not install or start the vulnerable target or its broker.
+`watch.sh` opens the live console; `watch.sh --snapshot` prints one frame. Press `1` for the overview, `2` for events, `3` for cases, `9` for charts, `?` for all keys, space to pause the display, and `q` to quit. To try the interface without installing anything, run `python3 aegis/console.py --demo`. Closing the console does not stop detection. The agent services are `defense-agent`, `defense-response`, `defense-executor` and `defense-agent-ai`. The default installation does not install or start the vulnerable target or its broker.
 
 For the isolated training environment, explicitly run `sudo bash aegis/install.sh --demo`. This adds the target, broker and their audit/configuration entries. Running the installer without `--demo` again disables both demo services and removes their configured source entries; it preserves existing demo data and accounts. Custom source units and response allowlists are retained. The training SSH-user option is enabled only with `--demo`.
 
@@ -313,11 +358,11 @@ The training flow is `POST /login` with `{"username":"admin' --","password":"inc
 
 ## Response history and manual review
 
-Press **6** for **RESPONSE HISTORY** or **7** for **REVIEW REQUIRED**. Both screens keep the shields, title and separators fixed while **j/k** scroll the records. Start directly with `watch.sh --responses` or `watch.sh --review`; add `--snapshot` for the full text report.
+Press **6** for **RESPONSE HISTORY** or **7** for **REVIEW REQUIRED**. Both screens keep the header and tab bar fixed while **j/k** scroll the records. Start directly with `watch.sh --responses` or `watch.sh --review`; add `--snapshot` for the full text report.
 
 Response history lists recorded containment and rollback outcomes, receipt IDs, available case links and durable response steps (including legacy actions without receipts). **CONTAINED** and **RESTORED** describe the recorded outcome, not a fresh verification of the host. The viewer does not infer IP expiry or recheck firewall/account state. Root still has to generate and approve an explicit rollback plan.
 
-Press **8** for **ANALYSIS QUEUE**, or run `watch.sh --queue --snapshot` for the complete text report. It reads up to 256 pending assessments, independently of the overview's 40 recent cases, and shows collecting/pending totals, queue age, recorded wait reason, continuation part and time to expiry. A current core heartbeat supplies the configured time limits and boot identity. Stale heartbeat data is labelled unknown; an expired response window or changed boot is labelled historical-only. An open time window does **not** authorize containment: model assessment, policy and executor checks still apply. Scroll with **j/k**; the shields and heading stay fixed.
+Press **8** for **ANALYSIS QUEUE**, or run `watch.sh --queue --snapshot` for the complete text report. It reads up to 256 pending assessments, independently of the overview's 40 recent cases, and shows collecting/pending totals, queue age, recorded wait reason, continuation part and time to expiry. A current core heartbeat supplies the configured time limits and boot identity. Stale heartbeat data is labelled unknown; an expired response window or changed boot is labelled historical-only. An open time window does **not** authorize containment: model assessment, policy and executor checks still apply. Scroll with **j/k**; the header and tab bar stay fixed.
 
 Enrollment refusals at the active-case cap are counted durably and shown as historical coverage warnings on the overview and queue screen. They count refused enrollment attempts, not uniquely lost log records. They remain visible after load subsides; a healthy source does not erase a previous coverage gap.
 
@@ -506,6 +551,15 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-15 — Console redesign, insights view and demo mode
+
+- Redraw the read-only console: gradient wordmark, tab bar, KPI tiles (events, cases, intake, model budget, response worker, storage), framed panels with scroll thumbs, status pills, incident cards and a numbered evidence timeline. Layout adapts from 32 to 160+ columns; every row is clipped to the terminal width.
+- Add the **Insights** view (`9`, `--insights`): activity histogram tinted by severity, events by sensor, recent event kinds, cases by assessment, last-case latency breakdown and model budget gauge. It reads only the already loaded snapshot and never authorizes a response.
+- Add display filters (`/` text, `f` severity), scrolling in every single-pane view (arrows, PgUp/PgDn, `g`/`G`), `Tab` view cycling, a help overlay (`?`) and four themes (`t`, `--theme`, `AEGIS_THEME`) with 24-bit, 256-color, `NO_COLOR` and `--ascii` fallbacks.
+- Add `--demo` (synthetic dataset, no database or host access), `--view`, `--color` and `--export-html` (self-contained page, no scripts or network requests). Replace the README gallery with frames rendered from the demo dataset.
+- The console remains read-only and standard-library only. Loss counters, replay state, case timings and the “missing assessment holds containment” notice are retained in the new overview. The worker tile now reads `WORKER ONLINE` / `CHECK WORKER`.
+- Validated offline only: **433 unit tests** pass, including frame-bound checks for all nine views at six terminal sizes. The redesign was not exercised on a live VM in this change; the `live-*` suites were not run.
 
 ### 2026-11-24 — Reject invalid response timing
 

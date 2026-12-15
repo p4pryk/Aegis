@@ -1,233 +1,398 @@
 #!/usr/bin/env python3
 """Read-only terminal dashboard. Standard library; no impact on defense services."""
-import argparse, datetime, json, os, re, select, shutil, signal, sys, textwrap, time, unicodedata, sqlite3
+import argparse, collections, json, os, re, select, shutil, signal, sys, time, sqlite3
 
 from presentation import case_display, event_display, action_display
 from queue_view import lines as queue_lines, read as read_queue
-
-class Line(str):
-    def __new__(cls,text,level='neutral',segments=None):
-        obj=super().__new__(cls,text);obj.level=level;obj.segments=segments;return obj
-
-COLORS={'healthy':'\x1b[32m','neutral':'\x1b[0m','warning':'\x1b[33m','critical':'\x1b[31m','defended':'\x1b[94m'}
-MARKERS={'neutral':'[i]','warning':'[!]','critical':'[x]','defended':'[<>]'}
-
-def painted(line):
-    parts=getattr(line,'segments',None) or [(str(line),getattr(line,'level','neutral'))]
-    return ''.join(COLORS[level]+text for text,level in parts)+'\x1b[0m'
+from tui import (GLYPHS, GRADIENT_STEPS, MARKERS, THEME_NAMES, Line, bar, cells, clip, color_depth, decoded, decorate, fit, hstack, number,
+                 paint, panel, parts_of, pill, plain, rule, safe, seg, sparkline, stacked, stamp, wrap_parts, wrapped)
 
 NAME = 'A E G I S'
 STATES = {'review_required':'REVIEW REQUIRED', 'authorized':'AUTHORIZED', 'collecting':'COLLECTING', 'awaiting_analysis':'ANALYZING', 'recognized':'ASSESSED', 'defended':'DEFENDED', 'observing':'MONITORING', 'insufficient_evidence':'INSUFFICIENT EVIDENCE', 'analysis_error':'ANALYSIS ERROR', 'defense_error':'RESPONSE ERROR'}
 STATES['review_closed'] = 'REVIEW CLOSED'
-ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+VIEWS = (('both','Overview'),('events','Events'),('cases','Cases'),('chain','Chain'),('sources','Sources'),('responses','Responses'),('review','Review'),('queue','Queue'),('insights','Insights'))
+TITLES = {'sources':'SOURCE HEALTH','responses':'RESPONSE HISTORY','review':'REVIEW REQUIRED','queue':'ANALYSIS QUEUE','chain':'INCIDENT CHAIN','events':'EVENTS','cases':'ASSESSMENT / RESPONSE','insights':'INSIGHTS'}
+SEVERITIES = (None,'warning','critical')
+WORDMARK = ('▄▀█ █▀▀ █▀▀ █ █▀','█▀█ ██▄ █▄█ █ ▄█')
+DOT = (' · ','border')
+HOLD = 'a missing assessment always holds containment'
 
-def safe(value):
-    value=ANSI.sub('',str(value))
-    return ''.join(c if c=='\n' or not unicodedata.category(c).startswith('C') else ' ' for c in value)
+class Frame(list):
+    """Rendered rows plus the scroll position that was actually applied."""
+    offset = 0;extent = 0
 
-def cells(value):
-    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in ('W','F') else 1 for c in value)
-
-def fit(value,width):
-    value=safe(value).replace('\n',' ');out='';used=0
-    for c in value:
-        n=cells(c)
-        if used+n>width:break
-        out+=c;used+=n
-    return out+' '*(width-used)
-
-def stamp(value):
-    try:return datetime.datetime.fromtimestamp(float(value)).strftime('%H:%M:%S')
-    except (ValueError,TypeError,OverflowError,OSError):return '--:--:--'
-
-def decoded(value,default):
-    try:return json.loads(value) if isinstance(value,str) else value
-    except (ValueError,TypeError):return default
-
-def wrapped(value,width,level='neutral'):
-    # Break long subjects and model text; fit() additionally bounds display cells.
-    return [Line(fit(line,width),level) for line in textwrap.wrap(safe(value).replace('\n',' '),width=max(1,width),break_long_words=True,break_on_hyphens=False)] or [Line(fit('',width),level)]
+def painted(line,theme='aegis',depth='256',ascii_only=False):
+    return paint(line,theme,depth,ascii_only)
 
 def logo(width):
-    if width<74:
-        return [fit('   .-------.   '+NAME,width),fit('   |  /\\  |   DEFENSE AGENT',width),fit('   | /++\\ |   ',width),fit('   \\  ++  /',width),fit('    \\___/    ',width)]
-    left=['   .----------.','   |   /\\     |','   |  /++\\    |','   |  \\++/    |','   \\    ++    /','    \\________/']
-    right=['.----------.   ','|     /\\   |   ','|    /++\\  |   ','|    \\++/  |   ','\\    ++    /   ',' \\________/    ']
-    middle=['',NAME,'DEFENSE AGENT','','','']
-    middle_width=width-32
-    return [fit(l,16)+fit(m.center(middle_width),middle_width)+fit(r,16) for l,m,r in zip(left,middle,right)]
+    if width<46:return [seg([(' ◆ ','accent-b'),('AEGIS','g0'),(' DEFENSE AGENT','muted')],width)]
+    rows=[]
+    for n,(mark,word) in enumerate(zip(('▟▙','▜▛'),WORDMARK)):
+        parts=[(' ','neutral'),(mark,'accent-b'),('  ','neutral')]
+        parts+=[(c,'g'+str(min(GRADIENT_STEPS-1,i*GRADIENT_STEPS//len(word)))) for i,c in enumerate(word)]
+        parts+=[('   ','neutral'),('DEFENSE AGENT','strong') if n==0 else ('linux vm sentinel · read-only console','dim')]
+        rows.append(seg(parts,width))
+    return rows
+
+def spread(left,right,width):
+    """One row with ``left`` clipped as needed and ``right`` flush against the edge."""
+    size=sum(cells(safe(t)) for t,_ in right)
+    if size+2>width:return seg(left,width)
+    return seg(parts_of(seg(left,width-size-1))+[(' ','neutral')]+right,width)
+
+def facts(pairs):
+    """[(label, value, style)] → dim labels, styled values, dotted separators."""
+    parts=[]
+    for label,value,style in pairs:
+        if parts:parts.append(DOT)
+        parts+=[(label+'\xa0','dim'),(str(value).replace(' ','\xa0'),style)]
+    return parts
+
+def source_heading(width,title="SOURCE HEALTH"):
+    return [rule(width),seg([('▍','accent'),(title,'heading')],width),rule(width)]
+
+def agent_state(data,now,paused=False,error=None):
+    heartbeat=data.get('heartbeat',{});healthy=0<=now-heartbeat.get('time',0)<15
+    if error:return 'DATA UNAVAILABLE','critical'
+    if paused:return 'DISPLAY PAUSED','warning'
+    return ('AGENT ONLINE','healthy') if healthy else ('CHECK AGENT','critical')
+
+def header(data,width,mode,now,paused=False,error=None,roomy=False):
+    rows=logo(width);status,level=agent_state(data,now,paused,error)
+    policy=str(data.get('heartbeat',{}).get('response_mode','unknown')).upper()
+    right=[('● ',level+'-b'),(status,level+'-b'),('  ','neutral'),pill(policy,'accent' if policy=='ENFORCE' else 'neutral'),('  ','neutral'),(stamp(now),'strong'),(' ','neutral')]
+    if len(rows)==2:
+        rows[0]=spread(parts_of(rows[0]),right,width)
+        rows[1]=spread(parts_of(rows[1]),[('audit · SSH · application · journald ','dim')],width)
+    else:rows.append(seg([(' ','neutral')]+right,width))
+    labels=[(key,f' {n} {label} ') for n,(key,label) in enumerate(VIEWS,1)]
+    gap=1 if sum(len(t) for _,t in labels)+len(labels)<=width else 0
+    if sum(len(t) for _,t in labels)>width:labels=[(key,text if key==mode else f' {n} ') for n,(key,text) in enumerate(labels,1)]
+    parts=[];under=[];position=0
+    for key,text in labels:
+        parts.append((text,'tab-active' if key==mode else 'tab'));under.append(('━'*len(text),'accent') if key==mode else ('─'*len(text),'border'))
+        if gap:parts.append((' ','neutral'));under.append(('─','border'))
+        position+=len(text)+gap
+    under.append(('─'*max(0,width-position),'border'))
+    return rows+([Line(' '*width)] if roomy and len(rows)==2 else [])+[seg(parts,width),seg(under,width)]
+
+def alerts(data,width,now,error=None):
+    health=data.get('sensor_health',{});spool=health.get('audit_spool',{});storage=data.get('storage_health',{});rows=[]
+    from monitoring import audit_stream_counts
+    def add(label,text):rows.append(seg([(' ','neutral'),pill(label,'critical'),(' '+text,'critical')],width,'critical'))
+    if error:add('DATA','Event store unavailable. Showing the last received state.')
+    if storage.get('pressure'):add('STORAGE PRESSURE','Database or disk headroom is low; check storage health.')
+    if spool.get('dropped',0) or audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending'):add('AUDIT LOSS','Audit records were rejected, interrupted or not written; [5] sources.')
+    if data.get('correlation_overload'):add('ENROLLMENT','CASE ENROLLMENT REFUSED — historical coverage gap; [8] queue details')
+    return rows
+
+def model_state(data,now):
+    model=data.get('model_health',{});status=model.get('status','MODEL UNAVAILABLE') if 0<=now-model.get('time',0)<45 else 'MODEL UNAVAILABLE'
+    return model,status,'healthy' if status in ('IDLE','ANALYZING') else 'warning'
+
+def worker_state(data,now):
+    worker=data.get('response_worker',{})
+    return ('WORKER ONLINE','healthy') if worker.get('status')!='stopped' and 0<=now-worker.get('time',0)<40 else ('CHECK WORKER','critical')
+
+def source_strip(data,width,now,hint=True):
+    from monitoring import visible_sources
+    parts=[('Sources ','dim')]
+    for source in visible_sources(data,now):
+        status=source['status'];level='critical' if status in ('DOWN','STALE','MISSING') else 'warning' if status in ('GAP','LAGGING','UNKNOWN') else 'healthy' if status in ('LIVE','QUIET') else 'dim'
+        parts+=[('● ' if status!='DISABLED' else '○ ',level),(source['name'].split()[0]+' ','neutral'),(status,level),('   ','neutral')]
+    return spread([(' ','neutral')]+parts,[('[5] details ','dim')] if hint else [],width)
+
+def model_strip(data,width,now):
+    model,status,level=model_state(data,now)
+    return seg([('Model ','dim'),(status,level)]+[DOT]+facts([('Pending',model.get('pending','--'),'neutral'),('Oldest',f"{model.get('oldest_seconds',0):.0f}s",'neutral'),('Calls',f"{model.get('hourly_calls','--')}/{model.get('cap','--')}",'neutral'),('Reserve',model.get('reserve','--'),'neutral')]),width,level)
+
+def tiles(data,width,now,history=None):
+    """KPI row: totals, intake, model budget, response worker and storage."""
+    count=min(6,width//19)
+    if count<3:return []
+    size=(width-(count-1))//count;inner=size-4
+    health=data.get('sensor_health',{});storage=data.get('storage_health',{});cases=data.get('cases',[])
+    total=sum(m.get('total',0) for m in data.get('metrics',[]))
+    from insights_view import activity
+    pending=sum(c.get('status') in ('collecting','awaiting_analysis') for c in cases)
+    levels=collections.Counter(case_display(c)['level'] for c in cases)
+    model,status,model_level=model_state(data,now);cap=model.get('cap') or 0;calls=model.get('hourly_calls') or 0
+    worker,worker_level=worker_state(data,now)
+    rate=health.get('records_per_second',0)
+    series=list(history)[-inner:] if history and len(history)>2 else None
+    built=[
+        ('EVENTS',[seg([(number(total),'strong'),(' total','dim')],inner),seg([(sparkline(activity(data,now,inner)[0],inner),'accent')],inner)],None),
+        ('CASES',[seg([(number(len(cases)),'strong'),(' · ','border'),(str(pending)+' pending','warning' if pending else 'dim')],inner),
+                  seg(stacked([(levels['critical'],'critical'),(levels['warning'],'warning'),(levels['defended'],'defended'),(levels['neutral']+levels['healthy'],'muted')],inner),inner)],None),
+        ('INTAKE',[seg([(f'{rate}','strong'),(' rec/s','dim')],inner),
+                   seg([(sparkline(series,inner),'accent2')],inner) if series else seg([('core p95 ','dim'),(f"{health.get('loop_p95_ms',0):.1f}ms",'neutral')],inner)],None),
+        ('MODEL',[seg([({'MODEL UNAVAILABLE':'UNAVAILABLE','RESPONSE BUDGET RESERVED':'BUDGET RESERVED','WAITING FOR MODEL':'WAITING'}.get(status,status),model_level)],inner,model_level),
+                  seg(bar(calls/cap if cap else 0,max(3,inner-len(f" {model.get('hourly_calls','--')}/{model.get('cap','--')}")),'warning' if cap and calls>=cap-(model.get('reserve') or 0) else 'healthy')+[(f" {model.get('hourly_calls','--')}/{model.get('cap','--')}",'neutral')],inner)],None if model_level=='healthy' else 'warning'),
+        ('RESPONSE',[seg([(worker,worker_level)],inner,worker_level),seg([(str(health.get('response_pending',0)),'neutral'),(' queued','dim')],inner)],None if worker_level=='healthy' else 'critical'),
+        ('STORAGE',[seg([(f"{storage.get('database_used_bytes',0)/1048576:.1f}",'strong'),(' MiB','dim')],inner),seg([('pressure ','dim'),('YES','critical') if storage.get('pressure') else ('none','healthy')],inner)],'critical' if storage.get('pressure') else None),
+    ]
+    order=[0,1,2,3,4,5][:count] if count>=5 else [0,1,3,4][:count]
+    blocks=[]
+    for position,index in enumerate(order):
+        title,rows,level=built[index]
+        blocks.append(panel(title,rows,size if position<len(order)-1 else width-(size+1)*(len(order)-1),4,level=level,title_style='muted'))
+    return hstack(blocks)
+
+def telemetry(data,width,now,compact=False):
+    """Loss counters, replay state and the latest case timings."""
+    health=data.get('sensor_health',{});journal=health.get('journal');context=health.get('journal_context');spool=health.get('audit_spool',{})
+    drops='--' if not isinstance(journal,dict) or not isinstance(context,dict) else str(journal.get('dropped_events',0)+context.get('dropped_events',0))
+    sources=[source for source in (journal,context) if isinstance(source,dict)]
+    gaps=sum(bool(source.get('cursor_gap_at')) for source in sources);pressure=sum(source.get('backpressure_count',0) for source in sources)
+    replay=('GAP REPORTED — CHECK JOURNAL RETENTION','critical') if gaps else ('CHECKPOINTED','healthy') if len(sources)==2 else ('UNAVAILABLE','warning')
+    lost=health.get('audit',{}).get('lost','--');bad=lambda value:'critical' if str(value) not in ('0','--') else 'neutral'
+    width=max(1,width-1);rows=[]
+    if compact:
+        cases=data.get('cases',[]);model,status,level=model_state(data,now);worker,worker_level=worker_state(data,now)
+        rows+=wrap_parts(facts([('Events',number(sum(m.get('total',0) for m in data.get('metrics',[]))),'strong'),('Cases',len(cases),'strong'),('Pending',sum(c.get('status') in ('collecting','awaiting_analysis') for c in cases),'neutral'),
+            ('Intake',f"{health.get('records_per_second',0)} rec/s",'neutral'),('Model',f"{status} {model.get('hourly_calls','--')}/{model.get('cap','--')}",level),('Response',worker,worker_level),('DB',f"{data.get('storage_health',{}).get('database_used_bytes',0)/1048576:.1f} MiB",'neutral')]),width)[:2]
+    rows+=wrap_parts(facts([('Audit lost',lost,bad(lost)),('Journal drops',drops,bad(drops)),('Rejected',spool.get('dropped','--'),bad(spool.get('dropped','--'))),('Backpressure',pressure,'neutral'),('Replay',)+replay,
+        ('Audit queue',f"{spool.get('rows','--')} ({spool.get('oldest_seconds',0):.1f}s)",'neutral'),('Journal queue',f"{health.get('journal_queue_depth',0)} ({health.get('journal_oldest_seconds',0):.1f}s)",'neutral')]),width)[:2]
+    timing=data.get('latest_timing') or {};parts=[('Last case ','dim')]
+    for n,(key,label) in enumerate((('collection_ms','collect'),('model_queue_ms','model queue'),('model_ms','model'),('result_wait_ms','result wait'),('response_ms','response'))):
+        if n:parts.append((' ▸ ','border'))
+        parts+=[(label+' ','dim'),(str(round(timing[key]))+'ms' if timing.get(key) is not None else '--','neutral')]
+    if not compact:rows+=wrap_parts(parts,width)[:2]
+    return [seg([(' ','neutral')]+parts_of(row),width) for row in rows]
+
+def matches(text,query):
+    return not query or query.lower() in str(text).lower()
+
+def narrowed(data,query='',severity=None):
+    """Display filter for the event and case panels; evidence and responses are untouched."""
+    if not query and not severity:return data
+    allowed={'warning':('warning','critical'),'critical':('critical',)}.get(severity)
+    events=[e for e in data.get('observations',[]) if (not allowed or event_display(e)['level'] in allowed) and matches(' '.join(str(e.get(k,'')) for k in ('source','kind','subject','description'))+' '+event_display(e)['message'],query)]
+    cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and matches(' '.join(str(c.get(k,'')) for k in ('id','kind','subject','status'))+' '+case_display(c)['label']+' '+case_display(c)['kind_label'],query)]
+    return dict(data,observations=events,cases=cases)
 
 def case_lines(data,width):
     lines=[]
     for case in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True):
-        evidence=decoded(case.get('evidence_json'),{}) or {};analysis=decoded(case.get('analysis_json'),{}) or {};actions=decoded(case.get('result_json'),[]) or []
+        evidence=decoded(case.get('evidence_json'),{}) or {};actions=decoded(case.get('result_json'),[]) or []
         login=next((e for e in evidence.get('events',[]) if e.get('kind')=='ssh_session_open'),None)
         account=next((e.get('subject') for e in evidence.get('events',[]) if e.get('kind')=='account_created'),None)
-        view=case_display(case)
+        view=case_display(case);level=view['level']
         path=next((e.get('details',{}).get('path') for e in evidence.get('events',[]) if e.get('kind')=='persistence_change'),None)
         focus=account or path
         title=view['kind_label']+((': '+str(focus)) if focus else '')
-        lines.extend(wrapped(MARKERS[view['level']]+' '+stamp(case.get('updated_at'))+' ['+view['label']+'] '+str(title),width,view['level']))
-        lines.extend(wrapped(view['status_label'],width,view['level']))
+        edge=[('▌ ',level if level!='neutral' else 'border')]
+        def add(parts,tone='neutral'):lines.extend(wrap_parts(parts,width,level=tone,first=edge,rest=edge))
+        add([pill(view['label'],level),(' '+str(title),'strong')],level)
+        lines.append(spread(edge+[(view['status_label'],level if level!='neutral' else 'muted')],[(stamp(case.get('updated_at')),'dim')],width))
         for signal in evidence.get('signals',[]):
             if isinstance(signal,dict) and signal.get('kind')=='possible_ssh_password_spray' and type(signal.get('distinct_accounts')) is int and 5<=signal['distinct_accounts']<=256:
-                lines.extend(wrapped('[!] Possible SSH password spraying: '+str(signal['distinct_accounts'])+' accounts in 120s; investigate.',width,'warning'))
+                add([('▲ ','warning-b'),('Possible SSH password spraying: '+str(signal['distinct_accounts'])+' accounts in 120s; investigate.','warning')],'warning')
             if isinstance(signal,dict) and signal.get('kind')=='ssh_success_after_failures' and type(signal.get('failure_count')) is int and 5<=signal['failure_count']<=256:
-                lines.extend(wrapped('[!] SSH login after '+str(signal['failure_count'])+' failed attempts from the same IP within 300s; investigate.',width,'warning'))
+                add([('▲ ','warning-b'),('SSH login after '+str(signal['failure_count'])+' failed attempts from the same IP within 300s; investigate.','warning')],'warning')
             if isinstance(signal,dict) and signal.get('kind')=='reported_ssh_success_after_failures' and type(signal.get('failure_count')) is int and 5<=signal['failure_count']<=256:
-                lines.extend(wrapped('[!] File reports SSH login after '+str(signal['failure_count'])+' failures for the same account and IP; verify the source.',width,'warning'))
+                add([('▲ ','warning-b'),('File reports SSH login after '+str(signal['failure_count'])+' failures for the same account and IP; verify the source.','warning')],'warning')
             if isinstance(signal,dict) and signal.get('kind')=='reported_app_success_after_failures' and type(signal.get('failure_count')) is int and 5<=signal['failure_count']<=32:
-                lines.extend(wrapped('[!] Application reports success after at least '+str(signal['failure_count'])+' failures for the same account and IP; verify the source.',width,'warning'))
+                add([('▲ ','warning-b'),('Application reports success after at least '+str(signal['failure_count'])+' failures for the same account and IP; verify the source.','warning')],'warning')
         if login:
-            d=login.get('details',{});lines.extend(wrapped('SSH '+str(d.get('user','--'))+' @ '+str(d.get('ip','--'))+' / session '+str(d.get('session','--')),width))
-        lines.extend(wrapped('Case: '+str(case.get('id','--'))+' / Evidence: '+str(len(evidence.get('events',[])))+' / links: '+str(len(evidence.get('edges',[]))),width))
+            d=login.get('details',{});add([('SSH ','dim'),(str(d.get('user','--')),'neutral'),(' @ ','dim'),(str(d.get('ip','--')),'accent2'),(' / session ','dim'),(str(d.get('session','--')),'neutral')])
+        add([('Case ','dim'),(str(case.get('id','--')),'muted'),(' · ','border'),('Evidence ','dim'),(str(len(evidence.get('events',[]))),'neutral'),(' · ','border'),('Links ','dim'),(str(len(evidence.get('edges',[]))),'neutral')])
         # The model may include an application session token in its narrative.
         summary=re.sub(r'\b[0-9a-f]{32}\b','[session redacted]',view['summary'],flags=re.I)
-        lines.extend(wrapped(summary,width))
+        add([(summary,'neutral')])
         if isinstance(actions,list):
             for action in actions:
+                if not isinstance(action,dict):continue
                 av=action_display(action)
-                lines.extend(wrapped(MARKERS[av['level']]+' '+av['message']+' / '+av['label'],width,av['level']))
-        lines.append('-'*width)
+                add([(GLYPHS[av['level']]+' ',av['level']+'-b'),(av['message'],av['level']),(' ','neutral'),pill(av['label'],av['level'])],av['level'])
+        lines.append(Line(' '*width))
     return lines or wrapped('Waiting for the first incident.',width)
+
+EVENT_ROW=re.compile(r'^#(\d+) (\S+) \[([^\]]+)\] (\w+): (.*)$')
+LINK_ROW=re.compile(r'^#(\d+) -> #(\d+) \[([A-Z ]+)\] (.*)$')
+SECTIONS=('RECORDED FACTS','EVIDENCE LINKS','DECISION / RESPONSE GATE','LOCAL ASSESSMENT','MODEL ASSESSMENT')
 
 def chain_lines(data,width,case_id=None):
     from incident_view import timeline
     cases=sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)
     case=next((c for c in cases if c['id']==case_id),None) if case_id else next(iter(cases),None)
     if not case:return wrapped('Selected case is not available. Use n/p to choose another case.',width)
-    lines=[]
+    lines=[];rail=[('│ ','border')];in_facts=False
     for text,level in timeline(case):
-        text=re.sub(r'\b[0-9a-f]{32}\b','[identifier redacted]',text,flags=re.I)
-        lines.extend(wrapped(text,width,level))
+        text=re.sub(r'\b[0-9a-f]{32}\b','[identifier redacted]',safe(text),flags=re.I)
+        event=EVENT_ROW.match(text);link=LINK_ROW.match(text)
+        section=next((s for s in SECTIONS if text.startswith(s)),None)
+        if text.startswith('CASE '):
+            view=case_display(case)
+            lines+=wrap_parts([('CASE ','dim'),(text[5:],'strong'),('  ','neutral'),pill(view['label'],view['level'])],width)
+        elif section:
+            in_facts=section=='RECORDED FACTS'
+            if lines:lines.append(Line(' '*width))
+            lines+=wrap_parts([('▍','accent'),(section,'heading'),(text[len(section):],'dim')],width)
+        elif event:
+            tone=event_display({'kind':event[4]})['level']
+            lines+=wrap_parts([('● ',tone+'-b' if tone!='neutral' else 'accent'),('#'+event[1],'accent-b'),(' '+event[2],'dim'),(' ['+event[3]+']','accent2'),(' '+event[4],tone+'-b' if tone!='neutral' else 'strong'),(' '+event[5],'neutral')],width,rest=rail+[('  ','neutral')])
+        elif link:
+            strength='healthy' if link[3]=='VERIFIED LINK' else 'warning' if link[3]=='CONTEXT ONLY' else 'neutral'
+            lines+=wrap_parts([('#'+link[1],'accent-b'),(' ──▶ ','border'),('#'+link[2],'accent-b'),('  ','neutral'),pill(link[3],strength),(' '+link[4],'muted' if level=='neutral' else level)],width,indent=4,level=level)
+        elif text.startswith('  ') and in_facts:
+            from tui import highlight
+            lines+=wrap_parts(highlight(text.strip(),level),width,level=level,first=rail+[('  ','neutral')],rest=rail+[('  ','neutral')])
+        else:
+            from tui import highlight
+            lines+=wrap_parts(highlight(text,level),width,level=level)
     return lines
 
 def event_lines(data,width):
-    lines=[]
-    for event in sorted(data.get('observations',[]),key=lambda e:e.get('time',0),reverse=True):
-        view=event_display(event)
-        lines.extend(wrapped(MARKERS[view['level']]+' '+stamp(event.get('time'))+' '+str(event.get('source','--'))+' / '+str(event.get('subject','--')),width,view['level']))
-        lines.extend(wrapped(view['message'],width,view['level']));lines.append('')
+    lines=[];events=sorted(data.get('observations',[]),key=lambda e:e.get('time',0),reverse=True)
+    if width>=96 and events:
+        # One scannable row per event when the terminal is wide enough.
+        source_width=22;subject_width=max(16,(width-source_width-14)*2//5)
+        lines.append(seg([('  TIME      '+'SOURCE'.ljust(source_width+1)+'SUBJECT'.ljust(subject_width+1)+'OBSERVATION','dim')],width))
+        for event in events:
+            view=event_display(event);level=view['level']
+            lines.append(seg([(GLYPHS[level]+' ',level+'-b' if level!='neutral' else 'dim'),(stamp(event.get('time'))+'  ','dim'),(fit(event.get('source','--'),source_width)+' ','accent2'),
+                              (fit(event.get('subject','--'),subject_width)+' ','strong' if level!='neutral' else 'neutral'),(view['message'],level if level!='neutral' else 'muted')],width,level))
+        return lines
+    for event in events:
+        view=event_display(event);level=view['level']
+        lines.extend(wrap_parts([(GLYPHS[level]+' ',level+'-b' if level!='neutral' else 'dim'),(stamp(event.get('time')),'dim'),(' '+str(event.get('source','--')),'accent2'),(' ›','dim'),(' '+str(event.get('subject','--')),'strong' if level!='neutral' else 'neutral')],width,indent=2,level=level))
+        lines.extend(wrap_parts([(view['message'],level if level!='neutral' else 'muted')],width,indent=2,level=level,first=[('  ','neutral')]));lines.append(Line(' '*width))
     return lines or wrapped('Waiting for events.',width)
-
-def source_heading(width,title="SOURCE HEALTH"):
-    return ["="*width,Line(fit(title.center(width),width)),"-"*width]
 
 def source_lines(data,width,now):
     from monitoring import visible_sources
     from coverage_check import lines as coverage_lines
-    health=data.get('sensor_health',{})
-    lines=coverage_lines(health.get('coverage_check',{}),width,now,0<=now-health.get('time',0)<15)+['-'*width]
+    health=data.get('sensor_health',{});lines=[seg([('▍','accent'),('COLLECTORS','heading'),(' / liveness and loss per source','dim')],width)]
+    table=width>=96;indent=68
+    if table:lines.append(seg([('  '+'SOURCE'.ljust(19)+'STATUS'.ljust(11)+'LAST INTAKE'.ljust(13)+'PENDING'.ljust(15)+'DELAY'.ljust(8)+'STATE','dim')],width))
     for source in visible_sources(data,now):
         status=source['status'];level='critical' if status in ('DOWN','STALE','MISSING') else 'warning' if status in ('GAP','LAGGING','UNKNOWN') else 'healthy' if status in ('LIVE','QUIET') else 'neutral'
-        marker='[OK]' if status in ('LIVE','QUIET') else '[--]' if status=='DISABLED' else '[!!]'
-        lines.extend(wrapped(f"{marker} {source['name']:<18} {status}",width,level))
+        tone=level if level!='neutral' else 'dim';cell=lambda value,size:fit(value,size).replace(' ','\xa0')
         last=source.get('last_record_at');age=f"{max(0,now-last):.0f}s ago" if last else 'not seen in this collector session'
-        lines.extend(wrapped('     Last intake: '+age+' | Pending: '+str(source.get('pending',0))+' '+source.get('unit','records')+f" | Delay: {source.get('lag_seconds',0):.1f}s",width))
-        lines.extend(wrapped('     '+source.get('reason',''),width,level));lines.append('')
+        pending=str(source.get('pending',0))+' '+source.get('unit','records');delay=f"{source.get('lag_seconds',0):.1f}s"
+        reason=[(source.get('reason',''),level if level in ('warning','critical') else 'muted')]
+        notes=[]
         if source.get('name')=='Kernel audit' and source.get('audit_parse_errors'):
-            lines.extend(wrapped(f"     Historical parse gaps: {source['audit_parse_errors']} | Reviewed: {source.get('audit_parse_reviewed',0)}. Lost records are not recovered.",width,'warning'));lines.append('')
+            notes.append(f"Historical parse gaps: {source['audit_parse_errors']} | Reviewed: {source.get('audit_parse_reviewed',0)}. Lost records are not recovered.")
         if source.get('name')=='Kernel audit' and source.get('audit_stream_gaps'):
-            lines.extend(wrapped(f"     Historical stream gaps: {source['audit_stream_gaps']} | Reviewed: {source.get('audit_stream_reviewed',0)} | Inbox: {source.get('audit_stream_identity','unknown')}. Lost records are not recovered.",width,'warning'));lines.append('')
+            notes.append(f"Historical stream gaps: {source['audit_stream_gaps']} | Reviewed: {source.get('audit_stream_reviewed',0)} | Inbox: {source.get('audit_stream_identity','unknown')}. Lost records are not recovered.")
+        if table:
+            label=pill(status,level);pad='\xa0'*max(1,11-len(label[0]))
+            lines.extend(wrap_parts([('● ' if status!='DISABLED' else '○ ',tone),(cell(source['name'],18),'strong'),(' ','neutral'),label,(pad,'neutral'),(cell(age if last else 'not seen yet',12),'neutral'),(' ','neutral'),(cell(pending,14),'neutral'),(' ','neutral'),(cell(delay,7),'neutral'),(' ','neutral')]+reason,width,level=level,rest=[(' '*indent,'neutral')]))
+        else:
+            lines.extend(wrap_parts([('● ' if status!='DISABLED' else '○ ',tone),(cell(source['name'],18),'strong'),(' ','neutral'),pill(status,level)],width,indent=2,level=level))
+            lines.extend(wrap_parts(facts([('Last intake:',age,'neutral'),('Pending:',pending,'neutral'),('Delay:',delay,'neutral')]),width,indent=2,first=[('  ','neutral')]))
+            lines.extend(wrap_parts(reason,width,indent=2,level=level,first=[('  ','neutral')]))
+        for note in notes:lines.extend(wrap_parts([(note,'warning')],width,indent=2,level='warning',first=[('  ','neutral')]))
+        if not table:lines.append(Line(' '*width))
+    plain_rows=['-'*width]+coverage_lines(health.get('coverage_check',{}),width,now,0<=now-health.get('time',0)<15)
     coverage=data.get('sensor_health',{}).get('system_log_coverage',{})
     if coverage:
-        lines.append('-'*width)
-        lines.extend(wrapped('SYSTEM LOG COVERAGE / '+('ENABLED' if coverage.get('enabled') else 'DISABLED')+' / '+str(coverage.get('mode','unknown')).upper(),width))
+        plain_rows.append('-'*width)
+        plain_rows.extend(wrapped('SYSTEM LOG COVERAGE / '+('ENABLED' if coverage.get('enabled') else 'DISABLED')+' / '+str(coverage.get('mode','unknown')).upper(),width))
         counters=coverage.get('journal_counts',{})
-        if coverage.get('mode')=='journal':lines.extend(wrapped(f"Service journal: read {counters.get('read',0)} / parsed {counters.get('parsed',0)} / unrecognized {counters.get('unrecognized',0)}",width))
-        for category in coverage.get('categories',[]):lines.extend(wrapped('  Parser: '+category,width))
-        for category,path in coverage.get('paths',{}).items():lines.extend(wrapped('  '+category+': '+path+(' / fallback candidate; not being read' if coverage.get('mode')=='journal' else ''),width))
-        lines.extend(wrapped(coverage.get('limitations',''),width,'warning'))
+        if coverage.get('mode')=='journal':plain_rows.extend(wrapped(f"Service journal: read {counters.get('read',0)} / parsed {counters.get('parsed',0)} / unrecognized {counters.get('unrecognized',0)}",width))
+        for category in coverage.get('categories',[]):plain_rows.extend(wrapped('  Parser: '+category,width))
+        for category,path in coverage.get('paths',{}).items():plain_rows.extend(wrapped('  '+category+': '+path+(' / fallback candidate; not being read' if coverage.get('mode')=='journal' else ''),width))
+        plain_rows.extend(wrapped(coverage.get('limitations',''),width,'warning'))
         for source in data.get('sensor_health',{}).get('sources',[]):
-            if 'read' in source:lines.extend(wrapped(f"{source['name']}: read {source['read']} / parsed {source['parsed']} / unrecognized {source['unrecognized']} / copies skipped {source['duplicates']} / stale {source['stale']} / invalid {source['invalid']}",width))
+            if 'read' in source:plain_rows.extend(wrapped(f"{source['name']}: read {source['read']} / parsed {source['parsed']} / unrecognized {source['unrecognized']} / copies skipped {source['duplicates']} / stale {source['stale']} / invalid {source['invalid']}",width))
     applications=data.get('sensor_health',{}).get('application_coverage',[])
     if applications:
-        lines.append('-'*width)
-        lines.extend(wrapped('APPLICATION SOURCES / PRODUCER-REPORTED EVIDENCE',width))
+        plain_rows.append('-'*width)
+        plain_rows.extend(wrapped('APPLICATION SOURCES / PRODUCER-REPORTED EVIDENCE',width))
         for source in applications:
-            lines.extend(wrapped(source['application']+' / '+source['name']+' / '+source['format']+' / '+source['path'],width))
-        lines.extend(wrapped('Shared identifiers provide context, not proof of compromise. Generic application sources cannot authorize containment.',width,'warning'))
-    lines.append('-'*width)
-    lines.extend(wrapped('Checked every 5s / kernel audit probe every 30s',width))
-    lines.extend(wrapped('QUIET means the collector is alive, not that the source is disconnected.',width))
-    lines.extend(wrapped('Scope: selected journal streams, kernel audit and configured application logs. Liveness does not prove that every application emits logs. Historical gaps remain warnings after recovery.',width))
-    return lines
+            plain_rows.extend(wrapped(source['application']+' / '+source['name']+' / '+source['format']+' / '+source['path'],width))
+        plain_rows.extend(wrapped('Shared identifiers provide context, not proof of compromise. Generic application sources cannot authorize containment.',width,'warning'))
+    plain_rows.append('-'*width)
+    for note in ('Checked every 5s / kernel audit probe every 30s','QUIET means the collector is alive, not that the source is disconnected.',
+                 'Scope: selected journal streams, kernel audit and configured application logs. Liveness does not prove that every application emits logs. Historical gaps remain warnings after recovery.'):
+        plain_rows.extend(Line(str(row),'neutral',[(str(row),'dim')]) for row in wrapped(note,width))
+    return lines+decorate(plain_rows,width)
 
-def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0):
+def help_lines(width):
+    rows=[seg([('▍','accent'),('KEYS','heading')],width)]
+    for keys,text in (('1 – 9','switch view: overview, events, cases, chain, sources, responses, review, queue, insights'),('Tab / Shift-Tab','next / previous view'),
+                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),
+                      ('/','filter events and cases by text; Enter applies, Esc clears'),('f','cycle severity filter: all → suspicious and above → errors only'),
+                      ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
+        rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
+    rows+=[Line(' '*width),seg([('▍','accent'),('LEGEND','heading')],width)]
+    for level,text in (('neutral','recorded observation, no finding'),('warning','suspicious activity or uncertainty — review'),('critical','error, failed assessment or item needing an administrator'),('defended','recorded and verified defense or rollback outcome'),('healthy','collector or worker reporting normally')):
+        rows+=wrap_parts([(GLYPHS[level]+' ',level if level!='neutral' else 'dim'),pill(level.upper() if level!='neutral' else 'INFO',level),('  '+text,'neutral')],width,indent=4)
+    rows+=[Line(' '*width)]+wrap_parts([('This console is read-only. It never changes evidence, policy or host state; rollback remains a separate root-only command.','dim')],width)
+    return rows
+
+KEYS=(('1-9','views'),('⇥','next'),('j/k','scroll'),('n/p','case'),('/','filter'),('f','severity'),('t','theme'),('space','pause'),('?','help'),('q','quit'))
+
+def footer(width,prompt=None,note=''):
+    if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
+    parts=[]
+    for key,label in KEYS:parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
+    return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
+
+def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme=''):
     width=max(1,width);height=max(1,height);now=time.time() if now is None else now
     if width<32 or height<12:
-        compact=[fit('[<>] AEGIS / DEFENSE AGENT',width),fit('Enlarge the terminal window.',width)]
-        return (compact+[' '*width]*height)[:max(0,height-1)]+[fit('[q] quit',width)]
-    lines=logo(width)
-    if mode in ('sources','responses','review','queue'):lines.extend(source_heading(width,{'sources':'SOURCE HEALTH','responses':'RESPONSE HISTORY','review':'REVIEW REQUIRED','queue':'ANALYSIS QUEUE'}[mode]))
-    else:lines.append('='*width)
-    heartbeat=data.get('heartbeat',{});healthy=0<=now-heartbeat.get('time',0)<15
-    status='DATA UNAVAILABLE' if error else 'DISPLAY PAUSED' if paused else 'AGENT ONLINE' if healthy else 'CHECK AGENT'
-    lines.append(fit('['+status+']  '+stamp(now)+'  |  audit / SSH / application / journald',width))
-    metrics=data.get('metrics',[]);total=sum(m.get('total',0) for m in metrics)
-    queue=sum(c.get('status') in ('collecting','awaiting_analysis') for c in data.get('cases',[]))
-    health=data.get('sensor_health',{});journal=health.get('journal');context=health.get('journal_context')
-    drops='--' if not isinstance(journal,dict) or not isinstance(context,dict) else str(journal.get('dropped_events',0)+context.get('dropped_events',0))
-    lines.append(fit('Events: '+str(total)+'  |  Cases: '+str(len(data.get('cases',[])))+'  |  Pending in view: '+str(queue)+'  |  Audit lost: '+str(health.get('audit',{}).get('lost','--'))+'  |  Journal queue drops: '+drops,width))
-    sources=[source for source in (journal,context) if isinstance(source,dict)]
-    gaps=sum(bool(source.get('cursor_gap_at')) for source in sources)
-    pressure=sum(source.get('backpressure_count',0) for source in sources)
-    lines.append(fit('Journal backpressure waits: '+str(pressure)+'  |  Cursor replay: '+('GAP REPORTED — CHECK JOURNAL RETENTION' if gaps else 'CHECKPOINTED' if len(sources)==2 else 'UNAVAILABLE'),width))
-    spool=health.get('audit_spool',{});storage=data.get('storage_health',{});worker=data.get('response_worker',{})
-    worker_status='ONLINE' if worker.get('status')!='stopped' and 0<=now-worker.get('time',0)<40 else 'CHECK WORKER'
-    warning=' [! STORAGE PRESSURE]' if storage.get('pressure') else ''
-    from monitoring import audit_stream_counts
-    warning+=' [! AUDIT LOSS]' if spool.get('dropped',0) or audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending') else ''
-    lines.append(fit(f"Audit + journal: {health.get('records_per_second',0)} records/s | Audit pending: {spool.get('rows','--')} | Oldest: {spool.get('oldest_seconds',0):.1f}s | Lost: {spool.get('dropped','--')}"+warning,width))
-    lines.append(fit(f"Core p95: {health.get('loop_p95_ms',0):.1f}ms | Journal pending: {health.get('journal_queue_depth',0)} ({health.get('journal_oldest_seconds',0):.1f}s) | Response: {worker_status}/{health.get('response_pending',0)} | DB: {storage.get('database_used_bytes',0)/1048576:.1f} MiB",width))
-    lines.append(fit('Response policy: '+str(heartbeat.get('response_mode','unknown')).upper()+' | Missing model assessment always holds containment',width))
-    model=data.get('model_health',{});model_status=model.get('status','MODEL UNAVAILABLE') if 0<=now-model.get('time',0)<45 else 'MODEL UNAVAILABLE'
-    lines.append(Line(fit(f"Model: {model_status} | Pending: {model.get('pending','--')} | Oldest: {model.get('oldest_seconds',0):.0f}s | Calls: {model.get('hourly_calls','--')}/{model.get('cap','--')} | Reserve: {model.get('reserve','--')}",width),'neutral' if model_status in ('IDLE','ANALYZING') else 'warning'))
-    if data.get('correlation_overload'):
-        lines.append(Line(fit('CASE ENROLLMENT REFUSED — historical coverage gap; [8] queue details',width),'critical'))
-    timing=data.get('latest_timing') or {}
-    lines.append(fit('Last case [ms] — collect / model queue / model / result wait / response: '+ ' / '.join(str(round(timing[k])) if timing.get(k) is not None else '--' for k in ('collection_ms','model_queue_ms','model_ms','result_wait_ms','response_ms')),width))
-    from monitoring import visible_sources
-    sources=visible_sources(data,now)
-    source_warning=any(s['status'] in ('DOWN','STALE','MISSING','GAP','LAGGING','UNKNOWN') for s in sources)
-    lines.append(Line(fit('Sources: '+' | '.join(s['name'].split()[0]+' '+s['status'] for s in sources)+'  [5] details',width),'warning' if source_warning else 'healthy'))
-    if mode=='queue':
-        lines=lines[:len(logo(width))+4]
-        lines.append('-'*width)
-    if mode in ('responses','review'):
+        compact=[fit('◆ AEGIS / DEFENSE AGENT',width),fit('Enlarge the terminal window.',width)]
+        return Frame((compact+[' '*width]*height)[:max(0,height-1)]+[fit('[q] quit',width)])
+    lines=header(data,width,mode,now,paused,error,roomy=height>=30)+alerts(data,width,now,error)
+    shown=narrowed(data,query,severity) if mode in ('both','events','cases') else data
+    filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])
+    applied=0;extent=0
+    def pane(title,body,context=()):
+        nonlocal applied,extent
+        lines.extend(context)
+        rows=max(0,height-len(lines)-2);visible=max(0,rows-2)
+        if rows<3:lines.extend(clip(row,width) for row in body[:rows]);return
+        extent=max(0,len(body)-visible);applied=min(max(0,offset),extent)
+        hint=f'{applied+1}–{min(len(body),applied+visible)} of {len(body)}' if extent else ''
+        lines.extend(panel(title,body[applied:applied+visible],width,rows,hint=hint,scroll=(applied,len(body))))
+    inner=max(1,width-4)
+    if overlay:pane('HELP',help_lines(inner))
+    elif mode=='both':
+        top=tiles(data,width,now,history) if height>=28 and width>=76 else []
+        lines.extend(top);lines.extend(telemetry(data,width,now,compact=not top));lines.append(source_strip(data,width,now))
+        if filters:lines.append(seg([(' ','neutral')]+filters,width))
+        body_rows=max(0,height-len(lines)-2)
+        if width>=100 and body_rows>=3:
+            left=max(34,(width-1)*42//100);right=width-1-left
+            lines.extend(hstack([panel('EVENTS · latest first',event_lines(shown,left-4),left,body_rows),panel('ASSESSMENT / RESPONSE',case_lines(shown,right-4),right,body_rows,hint=HOLD)]))
+        elif body_rows>=6:
+            case_rows=body_rows//2;event_rows=body_rows-case_rows
+            lines.extend(panel('ASSESSMENT / RESPONSE',case_lines(shown,inner),width,case_rows,hint=HOLD));lines.extend(panel('EVENTS · latest first',event_lines(shown,inner),width,event_rows))
+        else:lines.extend(clip(row,width) for row in case_lines(shown,width)[:body_rows])
+    elif mode=='insights':
+        from insights_view import lines as insight_lines
+        top=tiles(data,width,now,history) if height>=34 and width>=76 else []
+        lines.extend(top);body=insight_lines(data,width,now)
+        rows=max(0,height-len(lines)-2);extent=max(0,len(body)-rows);applied=min(max(0,offset),extent)
+        lines.extend(clip(row,width) for row in body[applied:applied+rows])
+    elif mode=='events':
+        pane('EVENTS · latest first',event_lines(shown,inner),[seg([(' ','neutral')]+facts([('Loaded',len(data.get('observations',[])),'neutral'),('Shown',len(shown.get('observations',[])),'strong')])+[('   ','neutral')]+filters,width)])
+    elif mode=='cases':
+        pane('ASSESSMENT / RESPONSE',case_lines(shown,inner),[seg([(' ','neutral')]+facts([('Loaded',len(data.get('cases',[])),'neutral'),('Shown',len(shown.get('cases',[])),'strong')])+[('   ','neutral')]+filters,width)])
+    elif mode=='chain':
+        ordered=sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True);ids=[c['id'] for c in ordered]
+        current=case_id if case_id else (ids[0] if ids else None)
+        position=f'{ids.index(current)+1} of {len(ids)}' if current in ids else '-- of '+str(len(ids))
+        pane('INCIDENT CHAIN',chain_lines(data,inner,case_id),[seg([(' ','neutral')]+facts([('Case',position,'strong'),('Selected',current or 'none','muted')])+[('   n/p select · recorded evidence, read-only','dim')],width)])
+    elif mode=='sources':pane('SOURCE HEALTH',source_lines(data,inner,now),[source_strip(data,width,now,False)])
+    elif mode=='queue':pane('ANALYSIS QUEUE',decorate(queue_lines(data,inner,now),inner),[seg([(' ','neutral')]+parts_of(model_strip(data,width-1,now)),width)])
+    else:
+        from response_view import history_lines
         rows=data.get('responses',[])
         attention=sum(r.get('state') in ('prepared','forward_uncertain','undo_running','undo_uncertain') or (r.get('last_state')=='refused' and r.get('state')!='restored') for r in rows)+len(data.get('review_cases',[]))
-        lines=lines[:len(logo(width))+4]
-        lines.append(fit(f"Receipts loaded: {len(rows)} | Review items: {attention} | History: {data.get('response_history_status','UNAVAILABLE')}",width))
-        lines.append(Line(fit('Recorded outcomes / not a live host-state check / read-only',width),'warning'))
-        lines.append('-'*width)
-    if error:lines.append(fit('Event store unavailable. Showing the last received state.',width))
-    body_rows=max(0,height-len(lines)-2)
-    if mode in ('chain','sources','responses','review','queue'):
-        from response_view import history_lines
-        body=chain_lines(data,width,case_id) if mode=='chain' else source_lines(data,width,now) if mode=='sources' else queue_lines(data,width,now) if mode=='queue' else history_lines(data,width,mode=='review')
-        offset=min(max(0,offset),max(0,len(body)-body_rows))
-        lines.extend((body[offset:offset+body_rows]+[' '*width]*body_rows)[:body_rows])
-    elif mode=='both' and width>=100:
-        left=max(32,int((width-3)*.40));right=width-left-3
-        events=[fit('EVENTS / LATEST FIRST',left),'-'*left]+event_lines(data,left)
-        cases=[fit('ASSESSMENT / RESPONSE',right),'-'*right]+case_lines(data,right)
-        for i in range(body_rows):
-            ev=events[i] if i<len(events) else '';ca=cases[i] if i<len(cases) else ''
-            parts=[(fit(ev,left),getattr(ev,'level','neutral')),(' | ','neutral'),(fit(ca,right),getattr(ca,'level','neutral'))]
-            lines.append(Line(''.join(t for t,_ in parts),segments=parts))
-    elif mode=='both':
-        case_rows=max(0,body_rows//2-1);event_rows=max(0,body_rows-case_rows-2)
-        lines.append(fit('ASSESSMENT / RESPONSE',width));lines.extend((case_lines(data,width)+[' '*width]*case_rows)[:case_rows])
-        lines.append(fit('EVENTS / LATEST FIRST',width));lines.extend((event_lines(data,width)+[' '*width]*event_rows)[:event_rows])
-    else:
-        title='EVENTS' if mode=='events' else 'ASSESSMENT / RESPONSE'
-        body=event_lines(data,width) if mode=='events' else case_lines(data,width)
-        lines.extend(([fit(title,width),'-'*width]+body+[' '*width]*body_rows)[:body_rows])
+        status=data.get('response_history_status','UNAVAILABLE')
+        context=[seg([(' ','neutral')]+facts([('Receipts loaded:',len(rows),'neutral'),('Review items:',attention,'critical' if attention else 'healthy'),('History:',status,'healthy' if status=='AVAILABLE' else 'warning')]),width),
+                 seg([(' Recorded outcomes / not a live host-state check / read-only','warning')],width,'warning')]
+        pane(TITLES[mode],decorate(history_lines(data,inner,mode=='review'),inner),context)
     lines=lines[:max(0,height-2)]
-    lines+=[' '*width]*(max(0,height-2)-len(lines))
-    lines.append('-'*width);lines.append(fit('[1-3] views [4] chain [5] sources [6] responses [7] review [8] queue [j/k] scroll [q] quit',width))
-    return lines[:height]
+    lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
+    lines+=footer(width,prompt,('theme '+theme if theme else ''))
+    frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
+    return frame
 
 def read_snapshot(database,case_id=None):
     # Read-only URI and query_only enforce a viewer with no database mutations.
@@ -255,6 +420,23 @@ def read_snapshot(database,case_id=None):
         return {'response_steps':steps[:200],'response_steps_more':len(steps)>200,'cases':cases,'observations':events,'metrics':metrics,'review_cases':reviews[:200],'review_more':len(reviews)>200,**read_queue(conn),**states,**read_receipts(database)}
     finally:conn.close()
 
+def report(data,width,mode,case_id=None,error=None,now=None):
+    """Complete, untruncated text of one detail view for --snapshot."""
+    now=time.time() if now is None else now
+    if mode=='chain':return logo(width)+chain_lines(data,width,case_id)
+    if mode=='sources':return logo(width)+source_heading(width)+source_lines(data,width,now)
+    if mode=='insights':
+        from insights_view import lines as insight_lines
+        return logo(width)+source_heading(width,'INSIGHTS')+insight_lines(data,width,now)
+    if mode=='queue':output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+decorate(queue_lines(data,width,now),width)
+    else:
+        from response_view import history_lines
+        output=logo(width)+source_heading(width,TITLES[mode])+decorate(history_lines(data,width,mode=='review'),width)
+    if error:output+=wrapped('Event store unavailable; '+('queue' if mode=='queue' else 'review')+' coverage is incomplete.',width,'critical')
+    return output
+
+KEYMAP={b'\x1b[A':'up',b'\x1bOA':'up',b'k':'up',b'\x1b[B':'down',b'\x1bOB':'down',b'j':'down',b'\x1b[5~':'pageup',b'\x1b[6~':'pagedown',b'\x1b[H':'top',b'g':'top',b'\x1b[F':'bottom',b'G':'bottom',b'\t':'next',b'\x1b[Z':'previous'}
+
 def main():
     parser=argparse.ArgumentParser(description='AEGIS Defense Agent: live terminal interface')
     parser.add_argument('--database',default='/var/lib/defense-agent/incidents.db');parser.add_argument('--snapshot',action='store_true');parser.add_argument('--data-file');parser.add_argument('--width',type=int);parser.add_argument('--height',type=int)
@@ -263,55 +445,88 @@ def main():
     parser.add_argument('--responses',action='store_true',help='Show recorded response and rollback history')
     parser.add_argument('--review',action='store_true',help='Show incidents and actions requiring manual review')
     parser.add_argument('--queue',action='store_true',help='Show the complete bounded analysis backlog')
+    parser.add_argument('--insights',action='store_true',help='Show activity, sensor, latency and model-budget charts')
+    parser.add_argument('--view',choices=[key for key,_ in VIEWS]+['overview'],help='Open (or snapshot one frame of) a specific view')
+    parser.add_argument('--theme',choices=THEME_NAMES,default=os.environ.get('AEGIS_THEME') if os.environ.get('AEGIS_THEME') in THEME_NAMES else 'aegis',help='Color theme (also AEGIS_THEME); press t to cycle')
+    parser.add_argument('--color',choices=('auto','always','never'),default='auto',help='Color for --snapshot output; the live console honors NO_COLOR')
+    parser.add_argument('--ascii',action='store_true',help='Use ASCII instead of box-drawing and block characters')
+    parser.add_argument('--demo',action='store_true',help='Render a built-in synthetic dataset; reads no database and no host state')
+    parser.add_argument('--export-html',metavar='FILE',help='Write a self-contained HTML rendering of every view and exit')
     args=parser.parse_args();data={};error=None
-    try:data=json.loads(open(args.data_file).read()) if args.data_file else read_snapshot(args.database,args.case)
+    def load(selected=None):
+        if args.demo:
+            from demo_data import snapshot
+            return snapshot(time.time())
+        return json.loads(open(args.data_file).read()) if args.data_file else read_snapshot(args.database,selected)
+    try:data=load(args.case)
     except (OSError,ValueError,sqlite3.Error):error=True
     size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
+    ascii_only=args.ascii or 'utf' not in (getattr(sys.stdout,'encoding','') or '').lower()
+    mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'insights' if args.insights else 'chain' if args.case else 'both'
+    if args.view:mode='both' if args.view=='overview' else args.view
+    if args.export_html:
+        from html_export import document
+        now=time.time();frames=[]
+        for key,label in VIEWS:
+            selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
+            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None)))
+        with open(args.export_html,'w',encoding='utf-8') as stream:stream.write(document(frames,args.theme,demo=args.demo,now=now))
+        print('Wrote '+args.export_html);return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        output=logo(width)+source_heading(width)+source_lines(data,width,time.time()) if args.sources else logo(width)+chain_lines(data,width,args.case) if args.case else render(data,width,height,error=error)
-        if args.responses or args.review:
-            from response_view import history_lines
-            output=logo(width)+source_heading(width,'REVIEW REQUIRED' if args.review else 'RESPONSE HISTORY')+history_lines(data,width,args.review)
-            if error:output+=wrapped('Event store unavailable; review coverage is incomplete.',width,'critical')
-        if args.queue:
-            output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+queue_lines(data,width,time.time())
-            if error:output+=wrapped('Event store unavailable; queue coverage is incomplete.',width,'critical')
-        print('\n'.join(line.rstrip() for line in output))
+        detail=mode!='both' and not args.view
+        output=report(data,width,mode,args.case,error) if detail else render(data,width,height,mode,error=error,case_id=args.case)
+        colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
+        depth=color_depth()
+        print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
         return
     import termios,tty
-    original=termios.tcgetattr(sys.stdin);paused=False;mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'chain' if args.case else 'both';selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
+    original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
+    theme=args.theme;depth=color_depth();query='';severity=None;overlay=False;prompt=None;history=collections.deque(maxlen=240)
+    modes=[key for key,_ in VIEWS]
     def stop(signum,frame):raise KeyboardInterrupt
     old_signal=signal.signal(signal.SIGTERM,stop)
     try:
         tty.setcbreak(sys.stdin.fileno());sys.stdout.write('\x1b[?1049h\x1b[?25l');sys.stdout.flush()
         while True:
             size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
-            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset)
+            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme)
+            offset=lines.offset;state=(list(lines),theme)
             # Cursor home + erase each row: no appended lines, no scrollback growth.
-            if lines!=previous:
-                header_height=len(logo(max(1,width-1)))
-                for n,line in enumerate(lines):
-                    tint='\x1b[36m' if n<header_height else '\x1b[32m' if n==header_height+1 and not error and not paused else '\x1b[33m' if n==len(lines)-1 or (n==header_height+1 and (error or paused)) else '\x1b[0m'
-                    content=painted(line) if isinstance(line,Line) else tint+line+'\x1b[0m'
-                    sys.stdout.write(f'\x1b[{n+1};1H\x1b[2K'+content)
-                sys.stdout.flush();previous=lines
+            if state!=previous:
+                sys.stdout.write(''.join(f'\x1b[{n+1};1H\x1b[2K'+painted(line,theme,depth,ascii_only) for n,line in enumerate(lines)))
+                sys.stdout.flush();previous=state
             ready,_,_=select.select([sys.stdin],[],[],.2)
             if ready:
-                key=os.read(sys.stdin.fileno(),1)
+                key=os.read(sys.stdin.fileno(),16)
+                if prompt is not None:
+                    # Filter entry: printable text only; nothing typed here is executed.
+                    if key in (b'\r',b'\n'):query=prompt.strip();prompt=None;offset=0
+                    elif key==b'\x1b':query='';prompt=None
+                    elif key in (b'\x7f',b'\x08'):prompt=prompt[:-1]
+                    elif key in (b'\x03',b'\x04'):break
+                    elif not key.startswith(b'\x1b'):prompt=(prompt+safe(key.decode('utf-8','ignore')).replace('\n',''))[:48]
+                    continue
+                action=KEYMAP.get(key)
                 if key in (b'q',b'Q',b'\x03',b'\x04'):break
                 if key==b' ':paused=not paused
-                if key in (b'1',b'2',b'3',b'4',b'5',b'6',b'7',b'8'):
-                    mode={b'1':'both',b'2':'events',b'3':'cases',b'4':'chain',b'5':'sources',b'6':'responses',b'7':'review',b'8':'queue'}[key];offset=0
-                    if mode=='chain' and not selected:selected=next((c['id'] for c in data.get('cases',[])),None)
+                if key==b'?':overlay=not overlay;offset=0
+                if key==b'\x1b':overlay=False;query='';severity=None
+                if key==b't':theme=THEME_NAMES[(THEME_NAMES.index(theme)+1)%len(THEME_NAMES)]
+                if key==b'/':prompt=query;overlay=False
+                if key==b'f':severity=SEVERITIES[(SEVERITIES.index(severity)+1)%len(SEVERITIES)];offset=0
+                if key in (b'1',b'2',b'3',b'4',b'5',b'6',b'7',b'8',b'9'):mode=modes[int(key)-1];offset=0;overlay=False
+                if action in ('next','previous'):mode=modes[(modes.index(mode)+(1 if action=='next' else -1))%len(modes)];offset=0;overlay=False
+                if mode=='chain' and not selected:selected=next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
                 if mode=='chain' and key in (b'n',b'p'):
                     ids=[c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)]
                     if ids:selected=ids[((ids.index(selected) if selected in ids else 0)+(1 if key==b'n' else -1))%len(ids)];offset=0
-                if mode in ('chain','sources','responses','review','queue') and key in (b'j',b'k'):
-                    from response_view import history_lines
-                    body=chain_lines(data,width,selected) if mode=='chain' else source_lines(data,width,time.time()) if mode=='sources' else queue_lines(data,width,time.time()) if mode=='queue' else history_lines(data,width,mode=='review')
-                    offset=max(0,min(len(body)-1,offset+(3 if key==b'j' else -3)))
+                page=max(3,height-12)
+                if action in ('up','down','pageup','pagedown','top','bottom'):
+                    offset=max(0,min(lines.extent,{'up':offset-3,'down':offset+3,'pageup':offset-page,'pagedown':offset+page,'top':0,'bottom':lines.extent}[action]))
             if not paused and time.monotonic()>=next_poll:
-                try:data=json.loads(open(args.data_file).read()) if args.data_file else read_snapshot(args.database,selected);error=None
+                try:
+                    data=load(selected);error=None
+                    history.append(data.get('sensor_health',{}).get('records_per_second',0) or 0)
                 except (OSError,ValueError,sqlite3.Error):error=True
                 next_poll=time.monotonic()+1;previous=None
     except KeyboardInterrupt:pass
