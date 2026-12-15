@@ -12,7 +12,7 @@ def css(theme):
         rules.append('.s-neutral{color:#e5e5e5}')
         for name in THEMES['aegis']:
             bold = name in FALLBACK['bold'] or name.endswith('-b') or name[0] == 'g' and name[1:].isdigit()
-            inverse = name.startswith('pill-') and name != 'pill-neutral' or name == 'tab-active'
+            inverse = name.startswith('pill-') and name != 'pill-neutral' or name in ('tab-active', 'match')
             rules.append(f".s-{name}{{color:{'#111' if inverse else '#8a8a8a' if name in FALLBACK['dim'] else '#e5e5e5'};{'background:#e5e5e5;' if inverse else ''}{'font-weight:700;' if bold or inverse else ''}}}")
         return '\n'.join(rules)
     for name, (fg, bg, attrs) in table.items():

@@ -1,0 +1,84 @@
+"""Read-only pivot over the loaded snapshot: which addresses, accounts, paths and services recur.
+
+Counts describe what was recorded. A recurring entity is not a verdict and
+never authorizes a response.
+"""
+import re
+
+from presentation import case_display, event_display
+from tui import GLYPHS, Line, bar, cells, decoded, fit, number, seg, stamp, wrap_parts
+
+IPV4 = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
+RANK = {'neutral': 0, 'healthy': 0, 'defended': 1, 'warning': 2, 'critical': 3}
+ACCOUNT_FIELDS = ('user', 'actor', 'target_user', 'acct')
+TYPES = ('address', 'account', 'path', 'service', 'application')
+
+
+def classify(subject):
+    subject = str(subject)
+    if IPV4.match(subject) or ':' in subject and re.fullmatch(r'[0-9a-fA-F:]+', subject): return 'address', subject
+    if subject.startswith('/'): return 'path', subject
+    if subject.endswith('.service'): return 'service', subject
+    if ':' in subject: return 'application', subject.split(':', 1)[0]
+    return ('account', subject) if subject and subject != '--' else (None, None)
+
+
+def extract(data):
+    """[{type, value, events, cases, level, last}] ordered by severity, case count and volume."""
+    found = {}
+
+    def note(kind, value, level, when, case_id=None, count=True):
+        if not kind or value in (None, ''): return
+        row = found.setdefault((kind, str(value)), dict(type=kind, value=str(value), events=0, cases=set(), level='neutral', last=0))
+        if count: row['events'] += 1
+        if case_id: row['cases'].add(case_id)
+        if RANK[level] > RANK[row['level']]: row['level'] = level
+        if isinstance(when, (int, float)) and when > row['last']: row['last'] = when
+
+    for event in data.get('observations', []):
+        kind, value = classify(event.get('subject', ''))
+        note(kind, value, event_display(event)['level'], event.get('time'))
+    for case in data.get('cases', []):
+        level = case_display(case)['level']
+        evidence = decoded(case.get('evidence_json'), {}) or {}
+        for event in evidence.get('events', []) if isinstance(evidence, dict) else []:
+            if not isinstance(event, dict): continue
+            details = event.get('details') or {}; when = event.get('event_time')
+            seen = set()
+            if details.get('ip'): seen.add(('address', details['ip']))
+            for field in ACCOUNT_FIELDS:
+                if details.get(field): seen.add(('account', details[field]))
+            if details.get('path'): seen.add(('path', details['path']))
+            if details.get('application'): seen.add(('application', details['application']))
+            if not details.get('application'): seen.add(classify(event.get('subject', '')))
+            # Evidence events are counted once per case, never added to the observation volume.
+            for kind, value in seen: note(kind, value, level, when, case.get('id'), count=False)
+    rows = [dict(row, cases=len(row['cases'])) for row in found.values()]
+    return sorted(rows, key=lambda r: (-RANK[r['level']], -r['cases'], -r['events'], r['type'], r['value']))
+
+
+def lines(data, width, now, cursor=None, kind=None):
+    """Table rows plus ``spans``: the row index of every selectable entity."""
+    rows = [r for r in extract(data) if not kind or r['type'] == kind]
+    out = Rows(); out.entities = rows
+    value_width = max(16, width-67); top = max((r['events'] for r in rows), default=0)
+    out.append(seg([('    '+'TYPE'.ljust(13)+'ENTITY'.ljust(value_width+1)+'OBSERVED'.ljust(20)+'CASES'.ljust(7)+'WORST'.ljust(12)+'LAST SEEN', 'dim')], width))
+    for index, row in enumerate(rows):
+        level = row['level']; tone = level if level != 'neutral' else 'dim'; picked = index == cursor
+        out.spans.append(len(out))
+        out.append(seg([('▶ ' if picked else '  ', 'accent-b'), (GLYPHS[level]+' ', tone), (row['type'].ljust(13), 'accent2'),
+                        (fit(row['value'], value_width)+' ', 'strong' if picked or level != 'neutral' else 'neutral')]+
+                       bar(row['events']/top if top else 0, 12, 'accent' if level in ('neutral', 'healthy') else level)+
+                       [(' '+number(row['events']).rjust(5)+'  ', 'neutral'), (str(row['cases']).ljust(7), 'strong' if row['cases'] else 'dim'),
+                        ({'neutral': 'info', 'warning': 'suspicious', 'critical': 'error', 'defended': 'defended', 'healthy': 'info'}[level].ljust(12), tone),
+                        (stamp(row['last']) if row['last'] else '--', 'dim')], width, level))
+    if not rows: out += wrap_parts([('No entities in the loaded snapshot.', 'dim')], width)
+    out.append(Line(' '*width))
+    out += wrap_parts([('Built from the loaded observations and case evidence only. OBSERVED counts loaded observations; CASES counts loaded cases whose evidence names the entity. '
+                        'A shared address or account is context, not proof of one actor, and never authorizes a response.', 'dim')], width)
+    return out
+
+
+class Rows(list):
+    def __init__(self, *args):
+        super().__init__(*args); self.spans = []; self.entities = []

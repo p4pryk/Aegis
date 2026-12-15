@@ -4,22 +4,25 @@ import argparse, collections, json, os, re, select, shutil, signal, sys, time, s
 
 from presentation import case_display, event_display, action_display
 from queue_view import lines as queue_lines, read as read_queue
-from tui import (GLYPHS, GRADIENT_STEPS, MARKERS, THEME_NAMES, Line, bar, cells, clip, color_depth, decoded, decorate, fit, hstack, number,
+from tui import (mark, GLYPHS, GRADIENT_STEPS, MARKERS, THEME_NAMES, Line, bar, cells, clip, color_depth, decoded, decorate, fit, hstack, number,
                  paint, panel, parts_of, pill, plain, rule, safe, seg, sparkline, stacked, stamp, wrap_parts, wrapped)
 
 NAME = 'A E G I S'
 STATES = {'review_required':'REVIEW REQUIRED', 'authorized':'AUTHORIZED', 'collecting':'COLLECTING', 'awaiting_analysis':'ANALYZING', 'recognized':'ASSESSED', 'defended':'DEFENDED', 'observing':'MONITORING', 'insufficient_evidence':'INSUFFICIENT EVIDENCE', 'analysis_error':'ANALYSIS ERROR', 'defense_error':'RESPONSE ERROR'}
 STATES['review_closed'] = 'REVIEW CLOSED'
-VIEWS = (('both','Overview'),('events','Events'),('cases','Cases'),('chain','Chain'),('sources','Sources'),('responses','Responses'),('review','Review'),('queue','Queue'),('insights','Insights'))
-TITLES = {'sources':'SOURCE HEALTH','responses':'RESPONSE HISTORY','review':'REVIEW REQUIRED','queue':'ANALYSIS QUEUE','chain':'INCIDENT CHAIN','events':'EVENTS','cases':'ASSESSMENT / RESPONSE','insights':'INSIGHTS'}
+VIEWS = (('both','Overview'),('events','Events'),('cases','Cases'),('chain','Chain'),('sources','Sources'),('responses','Responses'),('review','Review'),('queue','Queue'),('insights','Insights'),('entities','Entities'))
+TITLES = {'sources':'SOURCE HEALTH','responses':'RESPONSE HISTORY','review':'REVIEW REQUIRED','queue':'ANALYSIS QUEUE','chain':'INCIDENT CHAIN','events':'EVENTS','cases':'ASSESSMENT / RESPONSE','insights':'INSIGHTS','entities':'ENTITIES'}
 SEVERITIES = (None,'warning','critical')
+SORTS = ('recent','severity','evidence')
+ENTITY_TYPES = (None,'address','account','path','service','application')
+RANK = {'critical':0,'warning':1,'defended':2,'neutral':3,'healthy':3}
 WORDMARK = ('▄▀█ █▀▀ █▀▀ █ █▀','█▀█ ██▄ █▄█ █ ▄█')
 DOT = (' · ','border')
 HOLD = 'a missing assessment always holds containment'
 
 class Frame(list):
     """Rendered rows plus the scroll position that was actually applied."""
-    offset = 0;extent = 0
+    offset = 0;extent = 0;items = 0;cursor = 0;picked = None;tabs = ();tab_row = -1
 
 def painted(line,theme='aegis',depth='256',ascii_only=False):
     return paint(line,theme,depth,ascii_only)
@@ -57,6 +60,20 @@ def agent_state(data,now,paused=False,error=None):
     if paused:return 'DISPLAY PAUSED','warning'
     return ('AGENT ONLINE','healthy') if healthy else ('CHECK AGENT','critical')
 
+def tab_layout(width,mode):
+    """Tab texts for the available width: padded, tight, then numbers only."""
+    roomy=[(key,f' {n%10} {label} ') for n,(key,label) in enumerate(VIEWS,1)]
+    if sum(len(t) for _,t in roomy)+len(roomy)<=width:return roomy,1
+    if sum(len(t) for _,t in roomy)<=width:return roomy,0
+    tight=[(key,text if key==mode else text[:-1]) for key,text in roomy]
+    if sum(len(t) for _,t in tight)<=width:return tight,0
+    return [(key,text if key==mode else f' {n%10} ') for n,(key,text) in enumerate(roomy,1)],0
+
+def tab_spans(width,mode):
+    labels,gap=tab_layout(width,mode);spans=[];position=0
+    for key,text in labels:spans.append((position,position+len(text),key));position+=len(text)+gap
+    return spans
+
 def header(data,width,mode,now,paused=False,error=None,roomy=False):
     rows=logo(width);status,level=agent_state(data,now,paused,error)
     policy=str(data.get('heartbeat',{}).get('response_mode','unknown')).upper()
@@ -65,9 +82,7 @@ def header(data,width,mode,now,paused=False,error=None,roomy=False):
         rows[0]=spread(parts_of(rows[0]),right,width)
         rows[1]=spread(parts_of(rows[1]),[('audit · SSH · application · journald ','dim')],width)
     else:rows.append(seg([(' ','neutral')]+right,width))
-    labels=[(key,f' {n} {label} ') for n,(key,label) in enumerate(VIEWS,1)]
-    gap=1 if sum(len(t) for _,t in labels)+len(labels)<=width else 0
-    if sum(len(t) for _,t in labels)>width:labels=[(key,text if key==mode else f' {n} ') for n,(key,text) in enumerate(labels,1)]
+    labels,gap=tab_layout(width,mode)
     parts=[];under=[];position=0
     for key,text in labels:
         parts.append((text,'tab-active' if key==mode else 'tab'));under.append(('━'*len(text),'accent') if key==mode else ('─'*len(text),'border'))
@@ -163,17 +178,35 @@ def telemetry(data,width,now,compact=False):
 def matches(text,query):
     return not query or query.lower() in str(text).lower()
 
+def case_text(case):
+    """Searchable text of a case: its identity plus the entities its evidence names."""
+    view=case_display(case);words=[str(case.get(k,'')) for k in ('id','kind','subject','status')]+[view['label'],view['kind_label']]
+    evidence=decoded(case.get('evidence_json'),{}) or {}
+    for event in evidence.get('events',[]) if isinstance(evidence,dict) else []:
+        if not isinstance(event,dict):continue
+        details=event.get('details') or {}
+        words+=[str(event.get('subject','')),str(event.get('kind',''))]+[str(details[k]) for k in ('ip','user','actor','target_user','acct','path','application') if details.get(k)]
+    return ' '.join(words)
+
+def ordered_cases(data,sort='recent'):
+    cases=sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)
+    if sort=='severity':cases.sort(key=lambda c:RANK[case_display(c)['level']])
+    if sort=='evidence':cases.sort(key=lambda c:-len((decoded(c.get('evidence_json'),{}) or {}).get('events',[])))
+    return cases
+
 def narrowed(data,query='',severity=None):
     """Display filter for the event and case panels; evidence and responses are untouched."""
     if not query and not severity:return data
     allowed={'warning':('warning','critical'),'critical':('critical',)}.get(severity)
     events=[e for e in data.get('observations',[]) if (not allowed or event_display(e)['level'] in allowed) and matches(' '.join(str(e.get(k,'')) for k in ('source','kind','subject','description'))+' '+event_display(e)['message'],query)]
-    cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and matches(' '.join(str(c.get(k,'')) for k in ('id','kind','subject','status'))+' '+case_display(c)['label']+' '+case_display(c)['kind_label'],query)]
+    cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and matches(case_text(c),query)]
     return dict(data,observations=events,cases=cases)
 
-def case_lines(data,width):
-    lines=[]
-    for case in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True):
+def case_lines(data,width,selected=None,sort='recent'):
+    from entities_view import Rows
+    lines=Rows();lines.spans={}
+    for case in ordered_cases(data,sort):
+        start=len(lines)
         evidence=decoded(case.get('evidence_json'),{}) or {};actions=decoded(case.get('result_json'),[]) or []
         login=next((e for e in evidence.get('events',[]) if e.get('kind')=='ssh_session_open'),None)
         account=next((e.get('subject') for e in evidence.get('events',[]) if e.get('kind')=='account_created'),None)
@@ -181,9 +214,10 @@ def case_lines(data,width):
         path=next((e.get('details',{}).get('path') for e in evidence.get('events',[]) if e.get('kind')=='persistence_change'),None)
         focus=account or path
         title=view['kind_label']+((': '+str(focus)) if focus else '')
-        edge=[('▌ ',level if level!='neutral' else 'border')]
+        picked=selected is not None and case.get('id')==selected
+        edge=[('█ ' if picked else '▌ ',level if level!='neutral' else 'accent' if picked else 'border')]
         def add(parts,tone='neutral'):lines.extend(wrap_parts(parts,width,level=tone,first=edge,rest=edge))
-        add([pill(view['label'],level),(' '+str(title),'strong')],level)
+        add(([('▶ ','accent-b')] if picked else [])+[pill(view['label'],level),(' '+str(title),'strong')],level)
         lines.append(spread(edge+[(view['status_label'],level if level!='neutral' else 'muted')],[(stamp(case.get('updated_at')),'dim')],width))
         for signal in evidence.get('signals',[]):
             if isinstance(signal,dict) and signal.get('kind')=='possible_ssh_password_spray' and type(signal.get('distinct_accounts')) is int and 5<=signal['distinct_accounts']<=256:
@@ -205,7 +239,7 @@ def case_lines(data,width):
                 if not isinstance(action,dict):continue
                 av=action_display(action)
                 add([(GLYPHS[av['level']]+' ',av['level']+'-b'),(av['message'],av['level']),(' ','neutral'),pill(av['label'],av['level'])],av['level'])
-        lines.append(Line(' '*width))
+        lines.spans[case.get('id')]=(start,len(lines));lines.append(Line(' '*width))
     return lines or wrapped('Waiting for the first incident.',width)
 
 EVENT_ROW=re.compile(r'^#(\d+) (\S+) \[([^\]]+)\] (\w+): (.*)$')
@@ -313,8 +347,8 @@ def source_lines(data,width,now):
 
 def help_lines(width):
     rows=[seg([('▍','accent'),('KEYS','heading')],width)]
-    for keys,text in (('1 – 9','switch view: overview, events, cases, chain, sources, responses, review, queue, insights'),('Tab / Shift-Tab','next / previous view'),
-                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),
+    for keys,text in (('1 – 9, 0','switch view: overview, events, cases, chain, sources, responses, review, queue, insights, entities'),('Tab / Shift-Tab','next / previous view'),
+                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),('↑ ↓  Enter','in cases and entities: move the selection; Enter opens the chain or filters cases by the entity'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse wheel and tab clicks'),
                       ('/','filter events and cases by text; Enter applies, Esc clears'),('f','cycle severity filter: all → suspicious and above → errors only'),
                       ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
         rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
@@ -324,7 +358,7 @@ def help_lines(width):
     rows+=[Line(' '*width)]+wrap_parts([('This console is read-only. It never changes evidence, policy or host state; rollback remains a separate root-only command.','dim')],width)
     return rows
 
-KEYS=(('1-9','views'),('⇥','next'),('j/k','scroll'),('n/p','case'),('/','filter'),('f','severity'),('t','theme'),('space','pause'),('?','help'),('q','quit'))
+KEYS=(('0-9','views'),('⇥','next'),('j/k','move'),('↵','open'),('n/p','case'),('s','sort'),('/','filter'),('f','severity'),('t','theme'),('space','pause'),('?','help'),('q','quit'))
 
 def footer(width,prompt=None,note=''):
     if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
@@ -332,7 +366,7 @@ def footer(width,prompt=None,note=''):
     for key,label in KEYS:parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
-def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme=''):
+def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note=''):
     width=max(1,width);height=max(1,height);now=time.time() if now is None else now
     if width<32 or height<12:
         compact=[fit('◆ AEGIS / DEFENSE AGENT',width),fit('Enlarge the terminal window.',width)]
@@ -340,13 +374,17 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
     lines=header(data,width,mode,now,paused,error,roomy=height>=30)+alerts(data,width,now,error)
     shown=narrowed(data,query,severity) if mode in ('both','events','cases') else data
     filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])
-    applied=0;extent=0
-    def pane(title,body,context=()):
+    applied=0;extent=0;items=0;picked=None;tab_row=len(lines)-2-len(alerts(data,width,now,error))
+    def pane(title,body,context=(),focus=None):
         nonlocal applied,extent
         lines.extend(context)
         rows=max(0,height-len(lines)-2);visible=max(0,rows-2)
         if rows<3:lines.extend(clip(row,width) for row in body[:rows]);return
         extent=max(0,len(body)-visible);applied=min(max(0,offset),extent)
+        if focus:
+            # Keep the selected item inside the window with the smallest possible move.
+            if focus[1]>applied+visible:applied=min(extent,focus[1]-visible)
+            if focus[0]<applied:applied=max(0,focus[0])
         hint=f'{applied+1}–{min(len(body),applied+visible)} of {len(body)}' if extent else ''
         lines.extend(panel(title,body[applied:applied+visible],width,rows,hint=hint,scroll=(applied,len(body))))
     inner=max(1,width-4)
@@ -372,7 +410,20 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
     elif mode=='events':
         pane('EVENTS · latest first',event_lines(shown,inner),[seg([(' ','neutral')]+facts([('Loaded',len(data.get('observations',[])),'neutral'),('Shown',len(shown.get('observations',[])),'strong')])+[('   ','neutral')]+filters,width)])
     elif mode=='cases':
-        pane('ASSESSMENT / RESPONSE',case_lines(shown,inner),[seg([(' ','neutral')]+facts([('Loaded',len(data.get('cases',[])),'neutral'),('Shown',len(shown.get('cases',[])),'strong')])+[('   ','neutral')]+filters,width)])
+        ids=[c.get('id') for c in ordered_cases(shown,sort)];items=len(ids)
+        position=min(max(0,cursor),items-1) if cursor is not None and items else None
+        picked=ids[position] if position is not None else None
+        body=case_lines(shown,inner,picked,sort)
+        pane('ASSESSMENT / RESPONSE',body,[seg([(' ','neutral')]+facts([('Loaded',len(data.get('cases',[])),'neutral'),('Shown',len(shown.get('cases',[])),'strong'),('Sort',sort,'accent')])+[('   ','neutral')]+filters+([('↑↓ select · Enter opens the chain','dim')] if items else []),width)],
+             focus=getattr(body,'spans',{}).get(picked))
+    elif mode=='entities':
+        from entities_view import lines as entity_lines
+        body=entity_lines(data,inner,now,None,entity_type);items=len(body.entities)
+        position=min(max(0,cursor),items-1) if cursor is not None and items else None
+        if position is not None:body=entity_lines(data,inner,now,position,entity_type);picked=body.entities[position]['value']
+        row=body.spans[position] if position is not None else None
+        pane('ENTITIES · addresses, accounts, paths and services that recur',body,[seg([(' ','neutral')]+facts([('Entities',items,'strong'),('Type',entity_type or 'all','accent')])+[('   ↑↓ select · Enter filters cases by the entity · s cycles type','dim')],width)],
+             focus=(row,row+1) if row is not None else None)
     elif mode=='chain':
         ordered=sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True);ids=[c['id'] for c in ordered]
         current=case_id if case_id else (ids[0] if ids else None)
@@ -390,8 +441,12 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         pane(TITLES[mode],decorate(history_lines(data,inner,mode=='review'),inner),context)
     lines=lines[:max(0,height-2)]
     lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
-    lines+=footer(width,prompt,('theme '+theme if theme else ''))
+    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''))
     frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
+    if query and not overlay and mode in ('both','events','cases'):
+        first=tab_row+2
+        for n in range(first,max(first,len(frame)-2)):frame[n]=mark(frame[n],query)
+    frame.items=items;frame.cursor=min(max(0,cursor or 0),max(0,items-1));frame.picked=picked;frame.tabs=tuple(tab_spans(width,mode));frame.tab_row=tab_row
     return frame
 
 def read_snapshot(database,case_id=None):
@@ -428,6 +483,9 @@ def report(data,width,mode,case_id=None,error=None,now=None):
     if mode=='insights':
         from insights_view import lines as insight_lines
         return logo(width)+source_heading(width,'INSIGHTS')+insight_lines(data,width,now)
+    if mode=='entities':
+        from entities_view import lines as entity_lines
+        return logo(width)+source_heading(width,'ENTITIES')+entity_lines(data,width,now)
     if mode=='queue':output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+decorate(queue_lines(data,width,now),width)
     else:
         from response_view import history_lines
@@ -446,13 +504,22 @@ def main():
     parser.add_argument('--review',action='store_true',help='Show incidents and actions requiring manual review')
     parser.add_argument('--queue',action='store_true',help='Show the complete bounded analysis backlog')
     parser.add_argument('--insights',action='store_true',help='Show activity, sensor, latency and model-budget charts')
+    parser.add_argument('--entities',action='store_true',help='Show recurring addresses, accounts, paths and services')
     parser.add_argument('--view',choices=[key for key,_ in VIEWS]+['overview'],help='Open (or snapshot one frame of) a specific view')
     parser.add_argument('--theme',choices=THEME_NAMES,default=os.environ.get('AEGIS_THEME') if os.environ.get('AEGIS_THEME') in THEME_NAMES else 'aegis',help='Color theme (also AEGIS_THEME); press t to cycle')
     parser.add_argument('--color',choices=('auto','always','never'),default='auto',help='Color for --snapshot output; the live console honors NO_COLOR')
     parser.add_argument('--ascii',action='store_true',help='Use ASCII instead of box-drawing and block characters')
     parser.add_argument('--demo',action='store_true',help='Render a built-in synthetic dataset; reads no database and no host state')
     parser.add_argument('--export-html',metavar='FILE',help='Write a self-contained HTML rendering of every view and exit')
+    parser.add_argument('--export-report',metavar='FILE',help='Write a Markdown incident report (all cases, or --case ID) and exit')
+    parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
+    parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
+    parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
     args=parser.parse_args();data={};error=None
+    def write_private(path,text):
+        # Exports carry the same case text as the terminal; create them owner-only.
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),'w',encoding='utf-8') as stream:stream.write(text)
+        print('Wrote '+path)
     def load(selected=None):
         if args.demo:
             from demo_data import snapshot
@@ -462,16 +529,22 @@ def main():
     except (OSError,ValueError,sqlite3.Error):error=True
     size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
     ascii_only=args.ascii or 'utf' not in (getattr(sys.stdout,'encoding','') or '').lower()
-    mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'insights' if args.insights else 'chain' if args.case else 'both'
+    mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'insights' if args.insights else 'entities' if args.entities else 'chain' if args.case else 'both'
     if args.view:mode='both' if args.view=='overview' else args.view
     if args.export_html:
         from html_export import document
         now=time.time();frames=[]
         for key,label in VIEWS:
             selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
-            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None)))
-        with open(args.export_html,'w',encoding='utf-8') as stream:stream.write(document(frames,args.theme,demo=args.demo,now=now))
-        print('Wrote '+args.export_html);return
+            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None,cursor=0 if key in ('cases','entities') else None)))
+        write_private(args.export_html,document(frames,args.theme,demo=args.demo,now=now));return
+    if args.export_report or args.save_snapshot:
+        if error:raise SystemExit('Event store unavailable; nothing was written.')
+        if args.export_report:
+            from report_export import markdown
+            write_private(args.export_report,markdown(data,time.time(),demo=args.demo,case_id=args.case))
+        if args.save_snapshot:write_private(args.save_snapshot,json.dumps(data,default=str))
+        return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
         detail=mode!='both' and not args.view
         output=report(data,width,mode,args.case,error) if detail else render(data,width,height,mode,error=error,case_id=args.case)
@@ -482,22 +555,37 @@ def main():
     import termios,tty
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
     theme=args.theme;depth=color_depth();query='';severity=None;overlay=False;prompt=None;history=collections.deque(maxlen=240)
-    modes=[key for key,_ in VIEWS]
+    modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
+    def notable(snapshot):
+        return {c.get('id'):(case_display(c)['label'],case_display(c)['kind_label']) for c in snapshot.get('cases',[]) if case_display(c)['level'] in ('warning','critical','defended')}
+    def set_mouse(enabled):sys.stdout.write('\x1b[?1000h\x1b[?1006h' if enabled else '\x1b[?1000l\x1b[?1006l');sys.stdout.flush()
     def stop(signum,frame):raise KeyboardInterrupt
     old_signal=signal.signal(signal.SIGTERM,stop)
     try:
         tty.setcbreak(sys.stdin.fileno());sys.stdout.write('\x1b[?1049h\x1b[?25l');sys.stdout.flush()
+        if mouse:set_mouse(True)
+        known=notable(data)
         while True:
             size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
-            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme)
-            offset=lines.offset;state=(list(lines),theme)
+            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=cursor if mode in ('cases','entities') else None,sort=sort,entity_type=entity_type,note=toast if time.monotonic()<toast_until else '')
+            offset=lines.offset;cursor=lines.cursor if mode in ('cases','entities') else cursor;state=([parts_of(line) for line in lines],theme)
             # Cursor home + erase each row: no appended lines, no scrollback growth.
             if state!=previous:
                 sys.stdout.write(''.join(f'\x1b[{n+1};1H\x1b[2K'+painted(line,theme,depth,ascii_only) for n,line in enumerate(lines)))
                 sys.stdout.flush();previous=state
             ready,_,_=select.select([sys.stdin],[],[],.2)
             if ready:
-                key=os.read(sys.stdin.fileno(),16)
+                key=os.read(sys.stdin.fileno(),32)
+                click=re.fullmatch(rb'\x1b\[<(\d+);(\d+);(\d+)([Mm])',key)
+                if click:
+                    # SGR mouse report: wheel scrolls, a press on the tab row switches view.
+                    button,column,row=int(click[1]),int(click[2])-1,int(click[3])-1
+                    if button in (64,65):key=b'k' if button==64 else b'j'
+                    elif button==0 and click[4]==b'M' and row==lines.tab_row and prompt is None:
+                        target=next((name for start,end,name in lines.tabs if start<=column<end),None)
+                        if target:mode=target;offset=0;cursor=0;overlay=False
+                        continue
+                    else:continue
                 if prompt is not None:
                     # Filter entry: printable text only; nothing typed here is executed.
                     if key in (b'\r',b'\n'):query=prompt.strip();prompt=None;offset=0
@@ -514,24 +602,38 @@ def main():
                 if key==b't':theme=THEME_NAMES[(THEME_NAMES.index(theme)+1)%len(THEME_NAMES)]
                 if key==b'/':prompt=query;overlay=False
                 if key==b'f':severity=SEVERITIES[(SEVERITIES.index(severity)+1)%len(SEVERITIES)];offset=0
-                if key in (b'1',b'2',b'3',b'4',b'5',b'6',b'7',b'8',b'9'):mode=modes[int(key)-1];offset=0;overlay=False
-                if action in ('next','previous'):mode=modes[(modes.index(mode)+(1 if action=='next' else -1))%len(modes)];offset=0;overlay=False
+                if key in (b'1',b'2',b'3',b'4',b'5',b'6',b'7',b'8',b'9',b'0'):mode=modes[(int(key)-1)%10];offset=0;cursor=0;overlay=False
+                if key==b'b':bell=not bell;toast='bell '+('on' if bell else 'off');toast_until=time.monotonic()+3
+                if key==b'm':mouse=not mouse;set_mouse(mouse);toast='mouse '+('on' if mouse else 'off');toast_until=time.monotonic()+3
+                if key==b's' and mode=='entities':entity_type=ENTITY_TYPES[(ENTITY_TYPES.index(entity_type)+1)%len(ENTITY_TYPES)];cursor=0;offset=0
+                elif key==b's':sort=SORTS[(SORTS.index(sort)+1)%len(SORTS)];cursor=0;offset=0
+                if key in (b'\r',b'\n') and not overlay and lines.picked:
+                    if mode=='cases':selected=lines.picked;mode='chain';offset=0
+                    elif mode=='entities':query=lines.picked[:48];mode='cases';cursor=0;offset=0
+                if action in ('next','previous'):mode=modes[(modes.index(mode)+(1 if action=='next' else -1))%len(modes)];offset=0;cursor=0;overlay=False
                 if mode=='chain' and not selected:selected=next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
                 if mode=='chain' and key in (b'n',b'p'):
                     ids=[c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)]
                     if ids:selected=ids[((ids.index(selected) if selected in ids else 0)+(1 if key==b'n' else -1))%len(ids)];offset=0
                 page=max(3,height-12)
-                if action in ('up','down','pageup','pagedown','top','bottom'):
+                if action in ('up','down','pageup','pagedown','top','bottom') and mode in ('cases','entities') and not overlay:
+                    cursor=max(0,min(lines.items-1,{'up':cursor-1,'down':cursor+1,'pageup':cursor-10,'pagedown':cursor+10,'top':0,'bottom':lines.items-1}[action]))
+                elif action in ('up','down','pageup','pagedown','top','bottom'):
                     offset=max(0,min(lines.extent,{'up':offset-3,'down':offset+3,'pageup':offset-page,'pagedown':offset+page,'top':0,'bottom':lines.extent}[action]))
             if not paused and time.monotonic()>=next_poll:
                 try:
                     data=load(selected);error=None
                     history.append(data.get('sensor_health',{}).get('records_per_second',0) or 0)
+                    current=notable(data);fresh=[current[k] for k in current if known is not None and (k not in known or known[k][0]!=current[k][0])]
+                    if fresh:
+                        toast='new: '+fresh[0][0]+' — '+fresh[0][1]+(f' (+{len(fresh)-1})' if len(fresh)>1 else '');toast_until=time.monotonic()+8
+                        if bell:sys.stdout.write('\a');sys.stdout.flush()
+                    known=current
                 except (OSError,ValueError,sqlite3.Error):error=True
                 next_poll=time.monotonic()+1;previous=None
     except KeyboardInterrupt:pass
     finally:
         termios.tcsetattr(sys.stdin,termios.TCSAFLUSH,original);signal.signal(signal.SIGTERM,old_signal)
-        sys.stdout.write('\x1b[0m\x1b[?25h\x1b[?1049l');sys.stdout.flush()
+        sys.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l');sys.stdout.flush()
 
 if __name__=='__main__':main()

@@ -19,7 +19,8 @@ The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KP
 | `6` | Response History | Recorded containment and rollback outcomes. |
 | `7` | Review Required | Uncertain operations, refused rollback and failed assessments. |
 | `8` | Analysis Queue | Full bounded backlog, wait reasons and response timing limits. |
-| `9` | Insights | Activity histogram, events by sensor and kind, case mix, last-case latency and model budget. |
+| `9` | Insights | Activity histogram, events by sensor, kind and category, case mix, last-case latency and model budget. |
+| `0` | Entities | Addresses, accounts, paths and services that recur across loaded observations and case evidence. |
 
 **Overview — collection, analysis and operational health in one terminal.**
 
@@ -33,6 +34,10 @@ The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KP
 
 ![AEGIS incident chain with numbered evidence, verified links and the response gate](aegis/assets/console-chain.png)
 
+**Entities [0] — pivot on what recurs.** Select a row and press `Enter` to filter the cases whose evidence names that entity. A shared address or account is context, not proof of one actor.
+
+![AEGIS entities view listing addresses, accounts, paths and services with observation and case counts](aegis/assets/console-entities.png)
+
 <details>
 <summary><strong>Event stream [2]</strong> — normalized observations</summary>
 
@@ -42,6 +47,8 @@ The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KP
 
 <details>
 <summary><strong>Assessments [3]</strong> — incident cards and response outcomes</summary>
+
+Move the selection with the arrow keys and press `Enter` to open that incident's chain; `s` cycles the order (recent, severity, evidence size).
 
 ![AEGIS assessment cards with status pills and verified actions](aegis/assets/console-cases.png)
 
@@ -96,15 +103,18 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 
 | Key | Action |
 | --- | --- |
-| `1`–`9`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
+| `1`–`9`, `0`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
+| `↑` `↓`, `Enter` | In Cases and Entities: move the selection; `Enter` opens the selected incident chain, or filters cases by the selected entity. |
+| `s` | Cases: cycle the sort order (recent, severity, evidence size). Entities: cycle the entity type. |
 | `j` `k`, arrows, `PgUp` `PgDn`, `g` `G` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
 | `n` `p` | Select the next or previous incident in the chain view. |
 | `/` | Filter the event and case panels by text (`Enter` applies, `Esc` clears). |
 | `f` | Cycle the severity filter: all, suspicious and above, errors only. |
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
+| `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view). Mouse mode disables the terminal's own text selection, so it is off by default. |
 | `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
 
-The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
+The text filter also matches the addresses, accounts, paths and applications named in a case's evidence, and highlights its matches. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
 
 | Option | Effect |
 | --- | --- |
@@ -114,7 +124,11 @@ The filters change only what the event and case panels display. They do not alte
 | `--theme NAME` | Select a theme (also `AEGIS_THEME`). `mono` uses only bold, dim and reverse video. |
 | `--color auto\|always\|never` | Color for `--snapshot` output. The live console honors `NO_COLOR` and uses 24-bit color when `COLORTERM` announces it, otherwise the 256-color palette. |
 | `--ascii` | Replace box-drawing and block characters with ASCII. Selected automatically when the output encoding is not UTF-8. |
+| `--entities` | Open the entity pivot; with `--snapshot`, print the full table. |
+| `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
+| `--export-report FILE` | Write a Markdown incident report and exit: agent state, collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case. |
+| `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. |
 
 ```bash
 python3 aegis/console.py --demo
@@ -124,7 +138,7 @@ python3 aegis/console.py --demo
 python3 aegis/console.py --demo --export-html console.html --width 124 --height 40
 ```
 
-The gallery images are screenshots of that exported page in a headless browser. On an installed host, `watch.sh` accepts the same options, for example `./aegis/watch.sh --view insights`. An HTML export of real data contains the same case text as the terminal; treat the file as you would the terminal output.
+The gallery images are screenshots of that exported page in a headless browser. On an installed host, `watch.sh` accepts the same options, for example `./aegis/watch.sh --view insights`. Exports of real data (HTML, report, snapshot) contain the same case text as the terminal. They are created readable by the owner only (mode `0600`); treat them as you would the terminal output. A report describes recorded state at generation time and does not certify containment.
 
 ## How it works
 
@@ -552,6 +566,15 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 
 ## Change log
 
+### 2026-12-15 — Entity pivot, case selection and report export
+
+- Add the **Entities** view (`0`, `--entities`): addresses, accounts, paths, services and applications from loaded observations and case evidence, with observation volume, case count, worst level and last-seen time. `Enter` filters cases by the selected entity; `s` cycles the type.
+- Cases view: arrow-key selection with `Enter` to open the incident chain, and `s` to sort by recency, severity or evidence size. The text filter now also matches entities named in case evidence and highlights matches.
+- Insights: add an activity-by-category panel that groups recorded event kinds (initial access, credential access, execution, persistence, privilege change). It is a grouping for orientation, not an attribution.
+- Add `--export-report` (Markdown incident report, optionally one case) and `--save-snapshot` (JSON for later `--data-file` viewing). All export files are created with mode `0600`.
+- Add a footer notice and optional terminal bell (`b`, `--bell`) for new or re-labelled findings, and opt-in mouse support (`m`, `--mouse`).
+- Validated offline only: **441 unit tests** pass. Not exercised on a live VM; the `live-*` suites were not run.
+
 ### 2026-12-15 — Console redesign, insights view and demo mode
 
 - Redraw the read-only console: gradient wordmark, tab bar, KPI tiles (events, cases, intake, model budget, response worker, storage), framed panels with scroll thumbs, status pills, incident cards and a numbered evidence timeline. Layout adapts from 32 to 160+ columns; every row is clipped to the terminal width.
@@ -559,7 +582,7 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 - Add display filters (`/` text, `f` severity), scrolling in every single-pane view (arrows, PgUp/PgDn, `g`/`G`), `Tab` view cycling, a help overlay (`?`) and four themes (`t`, `--theme`, `AEGIS_THEME`) with 24-bit, 256-color, `NO_COLOR` and `--ascii` fallbacks.
 - Add `--demo` (synthetic dataset, no database or host access), `--view`, `--color` and `--export-html` (self-contained page, no scripts or network requests). Replace the README gallery with frames rendered from the demo dataset.
 - The console remains read-only and standard-library only. Loss counters, replay state, case timings and the “missing assessment holds containment” notice are retained in the new overview. The worker tile now reads `WORKER ONLINE` / `CHECK WORKER`.
-- Validated offline only: **433 unit tests** pass, including frame-bound checks for all nine views at six terminal sizes. The redesign was not exercised on a live VM in this change; the `live-*` suites were not run.
+- Validated offline only: **433 unit tests** pass, including frame-bound checks for every view at six terminal sizes. The redesign was not exercised on a live VM in this change; the `live-*` suites were not run.
 
 ### 2026-11-24 — Reject invalid response timing
 

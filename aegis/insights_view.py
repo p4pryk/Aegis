@@ -8,6 +8,25 @@ RANK = {'neutral': 0, 'healthy': 0, 'defended': 1, 'warning': 2, 'critical': 3}
 STAGES = (('collection_ms', 'collect', 'accent'), ('model_queue_ms', 'model queue', 'accent2'), ('model_ms', 'model', 'warning'),
           ('result_wait_ms', 'result wait', 'muted'), ('response_ms', 'response', 'defended'))
 COLUMN = ' ▁▂▃▄▅▆▇█'
+# Coarse grouping of recorded event kinds; a label for orientation, not an attribution.
+TACTICS = (('Initial access', ('http_sqli_signature', 'sqli_signature', 'http_attack_signature', 'sql_auth_bypass')),
+           ('Credential access', ('ssh_auth_failure', 'sudo_auth_failure', 'su_auth_failure')),
+           ('Execution', ('process_exec', 'application_signal')),
+           ('Persistence', ('account_created', 'persistence_change', 'app_persistence_job', 'app_account_job')),
+           ('Privilege change', ('identity_change', 'security_file_change', 'sudo_command', 'su_session_open')))
+
+
+def tactics(data):
+    """[(label, count, level)] over loaded observations and case evidence, each event counted once."""
+    seen = {}
+    for event in data.get('observations', []):
+        seen[('o', event.get('id', id(event)))] = event.get('kind')
+    for case in data.get('cases', []):
+        evidence = decoded(case.get('evidence_json'), {}) or {}
+        for event in evidence.get('events', []) if isinstance(evidence, dict) else []:
+            if isinstance(event, dict): seen[('e', event.get('event_id', id(event)))] = event.get('kind')
+    counts = collections.Counter(seen.values())
+    return [(label, sum(counts[k] for k in kinds), 'warning' if any(counts[k] and event_display({'kind': k})['level'] == 'warning' for k in kinds) else 'accent') for label, kinds in TACTICS]
 
 
 def span(data, now, limit=600):
@@ -107,6 +126,7 @@ def lines(data, width, now):
     rows += wrap_parts([('Status ', 'dim'), (str(model.get('status', 'MODEL UNAVAILABLE')) if fresh else 'MODEL UNAVAILABLE', 'healthy' if fresh and model.get('status') in ('IDLE', 'ANALYZING') else 'warning'),
                         (' · the reserve is kept for response-eligible chains', 'dim')], left-4)
     block_model = panel('MODEL BUDGET', rows, left)
+    block_tactics = ranked('ACTIVITY BY CATEGORY · grouping of event kinds, not attribution', tactics(data), left)
 
     # Totals by sensor.
     metrics = sorted(((m.get('source', '--'), m.get('total', 0) or 0) for m in data.get('metrics', [])), key=lambda m: -m[1])
@@ -127,6 +147,6 @@ def lines(data, width, now):
 
     note = wrap_parts([('Charts summarize the loaded console snapshot (latest 60 observations, 40 cases). They are descriptive counts, not detections, and never authorize a response.', 'dim')], width)
     if wide:
-        column_left = block_activity+block_latency+block_model; column_right = block_sources+block_kinds+block_cases
+        column_left = block_activity+block_tactics+block_latency+block_model; column_right = block_sources+block_kinds+block_cases
         return hstack([column_left, column_right])+note
-    return block_activity+block_sources+block_kinds+block_cases+block_latency+block_model+note
+    return block_activity+block_sources+block_kinds+block_cases+block_tactics+block_latency+block_model+note

@@ -178,6 +178,21 @@ def rich(line):
     return highlight(text, level)
 
 
+def mark(line, query):
+    """Re-style every case-insensitive occurrence of ``query`` without changing the text."""
+    if not query: return line
+    needle = query.lower(); out = []; hit = False
+    for text, style in rich(line):
+        low = text.lower(); position = 0
+        while True:
+            found = low.find(needle, position)
+            if found < 0: break
+            if found > position: out.append((text[position:found], style))
+            out.append((text[found:found+len(needle)], 'match')); position = found+len(needle); hit = True
+        if position < len(text): out.append((text[position:], style))
+    return Line(str(line), getattr(line, 'level', 'neutral'), out) if hit else line
+
+
 def decorate(lines, width):
     """Give rows produced by the text-only view modules their final styling."""
     out = []
@@ -286,7 +301,7 @@ def _theme(text, dim, muted, border, accent, accent2, gradient, healthy='#4ade80
         'healthy': (healthy, None, ''), 'warning': (warning, None, ''), 'critical': (critical, None, ''), 'defended': (defended, None, ''),
         'healthy-b': (healthy, None, 'b'), 'warning-b': (warning, None, 'b'), 'critical-b': (critical, None, 'b'), 'defended-b': (defended, None, 'b'), 'accent-b': (accent, None, 'b'),
         'pill-neutral': (text, chip, ''), 'pill-healthy': (ink, healthy, 'b'), 'pill-warning': (ink, warning, 'b'), 'pill-critical': (ink, critical, 'b'), 'pill-defended': (ink, defended, 'b'),
-        'pill-accent': (ink, accent, 'b'), 'tab': (muted, None, ''), 'tab-active': (ink, accent, 'b'), 'key': (accent, chip, 'b'), 'keytext': (muted, None, ''),
+        'pill-accent': (ink, accent, 'b'), 'match': (ink, warning, 'b'), 'tab': (muted, None, ''), 'tab-active': (ink, accent, 'b'), 'key': (accent, chip, 'b'), 'keytext': (muted, None, ''),
     }
     for n, color in enumerate(gradient): styles['g'+str(n)] = (color, None, 'b')
     return styles
@@ -308,7 +323,7 @@ THEME_NAMES = list(THEMES)
 BACKGROUNDS = {'aegis': '#0b1220', 'ember': '#16100c', 'matrix': '#050f09', 'mono': '#111111'}
 ASCII_MAP = str.maketrans({'╭': '+', '╮': '+', '╰': '+', '╯': '+', '─': '-', '━': '=', '│': '|', '┃': '#', '●': '*', '○': 'o', '▲': '!', '✖': 'x', '◆': '+',
                            '▍': '|', '▌': '|', '▏': '|', '▎': '|', '▋': '#', '▊': '#', '▉': '#', '█': '#', '░': '.', '▁': '_', '▂': '_', '▃': '.', '▄': ':', '▅': ':', '▆': '|', '▇': '|',
-                           '▀': '"', '▸': '>', '▶': '>', '·': '.', '…': '~', '◢': '/', '◣': '\\', '◥': '\\', '◤': '/', '›': '>', '⇥': '>', '▟': '/', '▙': '\\', '▜': '\\', '▛': '/', '—': '-', '–': '-', '≥': '>', '→': '>', '↑': '^', '↓': 'v', '┄': '-', '╌': '-', '├': '|', '└': '`', '┬': '+'})
+                           '▀': '"', '▸': '>', '▶': '>', '·': '.', '…': '~', '◢': '/', '◣': '\\', '◥': '\\', '◤': '/', '›': '>', '⇥': '>', '↵': '>', '▟': '/', '▙': '\\', '▜': '\\', '▛': '/', '—': '-', '–': '-', '≥': '>', '→': '>', '↑': '^', '↓': 'v', '┄': '-', '╌': '-', '├': '|', '└': '`', '┬': '+'})
 
 
 def color_depth(stream=None, environ=None):
@@ -331,7 +346,7 @@ def sgr(style, theme='aegis', depth='truecolor'):
     """Escape sequence for a named style."""
     table = THEMES.get(theme) or None
     if depth == 'none' or table is None:
-        codes = ['7'] if style.startswith('pill-') and style != 'pill-neutral' or style == 'tab-active' else ['1'] if style in ('heading', 'title', 'strong', 'key') or style.endswith('-b') or style.startswith('g') and style[1:].isdigit() else ['2'] if style in ('dim', 'border', 'track') else []
+        codes = ['7'] if style.startswith('pill-') and style != 'pill-neutral' or style in ('tab-active', 'match') else ['1'] if style in ('heading', 'title', 'strong', 'key') or style.endswith('-b') or style.startswith('g') and style[1:].isdigit() else ['2'] if style in ('dim', 'border', 'track') else []
         return '\x1b[0m'+('\x1b['+';'.join(codes)+'m' if codes else '')
     fg, bg, attrs = table.get(style, table['neutral']); codes = ['0']
     if 'b' in attrs: codes.append('1')

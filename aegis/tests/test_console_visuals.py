@@ -1,6 +1,6 @@
 import json,pathlib,subprocess,sys,tempfile,unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-import console,demo_data,html_export,insights_view,tui
+import console,demo_data,entities_view,html_export,insights_view,report_export,tui
 
 NOW=1_800_000_000.0
 MODES=[key for key,_ in console.VIEWS]
@@ -107,5 +107,83 @@ class ConsoleVisuals(unittest.TestCase):
             subprocess.check_call([sys.executable,script,'--demo','--export-html',str(target),'--width','124','--height','40'],stdout=subprocess.DEVNULL)
             page=target.read_text()
             for key,_ in console.VIEWS:self.assertIn('id="'+key+'"',page)
+
+    def test_entities_pivot_counts_observations_and_cases_separately(self):
+        rows={(r['type'],r['value']):r for r in entities_view.extract(self.data)}
+        sprayer=rows[('address',demo_data.SPRAYER)]
+        self.assertEqual(sprayer['cases'],2);self.assertEqual(sprayer['level'],'critical')
+        self.assertEqual(sprayer['events'],sum(e['subject']==demo_data.SPRAYER for e in self.data['observations']))
+        self.assertEqual(rows[('account','svc_backup')]['events'],0)
+        self.assertEqual(entities_view.extract({}),[])
+        self.assertEqual(entities_view.extract({'cases':[{'id':'x','evidence_json':'not json'},{'id':'y','evidence_json':'[1]'}]}),[])
+        only=entities_view.lines(self.data,120,NOW,kind='path')
+        self.assertTrue(only.entities);self.assertTrue(all(r['type']=='path' for r in only.entities))
+
+    def test_selection_follows_the_cursor_and_stays_visible(self):
+        ordered=[c['id'] for c in console.ordered_cases(self.data)]
+        for position in range(len(ordered)):
+            frame=console.render(self.data,104,24,'cases',now=NOW,cursor=position)
+            self.assertEqual(frame.picked,ordered[position]);self.assertEqual(frame.items,len(ordered))
+            text='\n'.join(frame);self.assertIn('▶',text);self.assertIn(ordered[position],text)
+        self.assertEqual(console.render(self.data,104,24,'cases',now=NOW,cursor=99).cursor,len(ordered)-1)
+        self.assertIsNone(console.render(self.data,104,24,'cases',now=NOW).picked)
+        self.assertIsNone(console.render({},104,24,'cases',now=NOW,cursor=3).picked)
+        last=len(entities_view.extract(self.data))-1
+        frame=console.render(self.data,124,20,'entities',now=NOW,cursor=last)
+        self.assertEqual(frame.picked,entities_view.extract(self.data)[last]['value']);self.assertIn('▶','\n'.join(frame))
+
+    def test_case_sort_orders(self):
+        severity=[console.case_display(c)['level'] for c in console.ordered_cases(self.data,'severity')]
+        self.assertEqual(severity,sorted(severity,key=console.RANK.get))
+        sizes=[len(json.loads(c['evidence_json'])['events']) for c in console.ordered_cases(self.data,'evidence')]
+        self.assertEqual(sizes,sorted(sizes,reverse=True))
+
+    def test_filter_matches_entities_named_by_evidence_and_marks_hits(self):
+        shown=console.narrowed(self.data,demo_data.ATTACKER)
+        self.assertEqual([c['kind'] for c in shown['cases']],['app_sql_account'])
+        frame=console.render(self.data,124,40,'cases',now=NOW,query='SVC_BACKUP')
+        hits=[text for line in frame for text,style in tui.rich(line) if style=='match']
+        self.assertTrue(hits);self.assertTrue(all(h.lower()=='svc_backup' for h in hits))
+        self.assertTrue(all(tui.cells(line)==124 for line in frame))
+
+    def test_tab_spans_match_the_rendered_tab_row(self):
+        for width in (160,124,104,80,46):
+            for mode in MODES:
+                frame=console.render(self.data,width,32,mode,now=NOW)
+                self.assertEqual({key for _,_,key in frame.tabs},set(MODES))
+                for start,end,key in frame.tabs:
+                    label=dict(console.VIEWS)[key]
+                    if end<=width and key==mode:self.assertIn(label,str(frame[frame.tab_row])[start:end])
+
+    def test_tactic_grouping_counts_each_event_once(self):
+        counts=dict((label,count) for label,count,_ in insights_view.tactics(self.data))
+        self.assertEqual(set(counts),{label for label,_ in insights_view.TACTICS})
+        self.assertEqual(insights_view.tactics({}),[(label,0,'accent') for label,_ in insights_view.TACTICS])
+        doubled=dict(self.data,observations=self.data['observations']*2)
+        self.assertEqual(dict((l,c) for l,c,_ in insights_view.tactics(doubled)),counts)
+
+    def test_markdown_report_escapes_and_redacts(self):
+        case=self.data['cases'][0];analysis=json.loads(case['analysis_json'])
+        analysis['summary']='<img src=x> | pipe `tick` '+'a'*32+' \x1b[2J';case['analysis_json']=json.dumps(analysis)
+        text=report_export.markdown(self.data,NOW,demo=True)
+        self.assertIn('Synthetic demo dataset',text);self.assertIn('## Cases (6)',text);self.assertIn('## Recurring entities',text)
+        import re
+        # Evidence text is reproduced verbatim only inside fenced blocks, which cannot be closed from within.
+        prose=re.sub(r'```text\n.*?\n```','',text,flags=re.S)
+        self.assertNotIn('<img',prose);self.assertNotIn('```',prose);self.assertNotIn('a'*32,text);self.assertNotIn('\x1b',text);self.assertIn('\\| pipe',text)
+        single=report_export.markdown(self.data,NOW,case_id=case['id'])
+        self.assertIn('## Cases (1)',single);self.assertNotIn('## Response receipts',single);self.assertIn('not a live host-state check',single)
+
+    def test_command_line_report_and_snapshot_round_trip(self):
+        script=console.__file__
+        with tempfile.TemporaryDirectory() as directory:
+            report=pathlib.Path(directory)/'report.md';saved=pathlib.Path(directory)/'snapshot.json'
+            subprocess.check_call([sys.executable,script,'--demo','--export-report',str(report),'--save-snapshot',str(saved)],stdout=subprocess.DEVNULL)
+            self.assertIn('# AEGIS incident report',report.read_text())
+            self.assertEqual(report.stat().st_mode&0o777,0o600);self.assertEqual(saved.stat().st_mode&0o777,0o600)
+            text=subprocess.check_output([sys.executable,script,'--data-file',str(saved),'--snapshot','--entities','--width','120'],text=True)
+            self.assertIn('ENTITIES',text);self.assertIn(demo_data.SPRAYER,text)
+            missing=subprocess.run([sys.executable,script,'--database',str(pathlib.Path(directory)/'none.db'),'--export-report',str(report)],capture_output=True,text=True)
+            self.assertNotEqual(missing.returncode,0);self.assertIn('nothing was written',missing.stderr)
 
 if __name__=='__main__':unittest.main()
