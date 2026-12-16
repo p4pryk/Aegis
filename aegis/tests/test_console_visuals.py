@@ -186,4 +186,62 @@ class ConsoleVisuals(unittest.TestCase):
             missing=subprocess.run([sys.executable,script,'--database',str(pathlib.Path(directory)/'none.db'),'--export-report',str(report)],capture_output=True,text=True)
             self.assertNotEqual(missing.returncode,0);self.assertIn('nothing was written',missing.stderr)
 
+    def test_changes_between_snapshots_are_listed_and_framed(self):
+        import compare_view
+        old=demo_data.earlier(NOW);found=compare_view.changes(old,self.data)
+        tags=[row['tag'] for row in found]
+        for tag in ('NEW CASE','ASSESSMENT','COLLECTOR','RESPONSE','REVIEW','EVIDENCE','NEW ENTITY'):self.assertIn(tag,tags)
+        self.assertEqual(compare_view.changes(self.data,self.data),[])
+        gone=[row for row in compare_view.changes(self.data,old) if row['tag']=='NOT LOADED']
+        self.assertEqual(len(gone),2);self.assertIn('not a resolution',gone[0]['text'])
+        levels=[compare_view.RANK[row['level']] for row in found];self.assertEqual(levels,sorted(levels))
+        for width,height in ((124,40),(80,24),(46,20)):
+            frame=console.render(self.data,width,height,'both',now=NOW,overlay='changes',baseline=old)
+            self.assertEqual(len(frame),height);self.assertTrue(all(tui.cells(line)==width for line in frame))
+        self.assertIn('CHANGES','\n'.join(console.render(self.data,124,40,'both',now=NOW,overlay='changes',baseline=old)))
+        self.assertIn('No earlier snapshot','\n'.join(console.render(self.data,124,40,'both',now=NOW,overlay='changes')))
+        self.assertIn('No recorded differences','\n'.join(compare_view.lines(self.data,self.data,100)))
+        self.assertIsInstance(compare_view.changes({'cases':[{'id':'x'}]},{'sensor_health':{'sources':['bad']},'responses':[None]}),list)
+
+    def test_related_cases_share_an_entity_and_are_context_only(self):
+        cases=self.data['cases'];pairs=entities_view.related(self.data,cases[0])
+        self.assertEqual([(other['kind'],shared) for other,shared in pairs],[('ssh_threshold',[('account','admin')])])
+        self.assertEqual(entities_view.related({'cases':[cases[0]]},cases[0]),[])
+        text='\n'.join(console.chain_lines(self.data,110,cases[0]['id']))
+        self.assertIn('RELATED CASES',text);self.assertIn('not an evidence link',text);self.assertIn(cases[1]['id'],text)
+        self.assertNotIn('RELATED CASES','\n'.join(console.chain_lines({'cases':[cases[0]]},110)))
+
+    def test_entity_csv_neutralises_formula_cells(self):
+        import csv,io
+        data={'observations':[{'time':NOW,'kind':'ssh_auth_failure','subject':'=cmd|x'},{'time':NOW,'kind':'ssh_auth_failure','subject':'203.0.113.9'}]}
+        rows=list(csv.reader(io.StringIO(entities_view.csv_text(data))))
+        self.assertEqual(rows[0],['type','entity','observations','cases','worst_level','last_seen_utc'])
+        values={row[1] for row in rows[1:]};self.assertIn("'=cmd|x",values);self.assertIn('203.0.113.9',values)
+        self.assertEqual(len(list(csv.reader(io.StringIO(entities_view.csv_text(self.data)))))-1,len(entities_view.extract(self.data)))
+
+    def test_health_check_exit_codes(self):
+        self.assertEqual(console.health_check({},NOW,True)[0],2)
+        self.assertEqual(console.health_check({},NOW)[0],2)
+        code,text=console.health_check(self.data,NOW);self.assertEqual(code,1)
+        for word in ('requiring review','App backend GAP','unconfirmed'):self.assertIn(word,text)
+        quiet=dict(self.data,review_cases=[],responses=[]);quiet['sensor_health']=dict(quiet['sensor_health'],sources=[dict(s,status='LIVE') for s in quiet['sensor_health']['sources']])
+        code,text=console.health_check(quiet,NOW);self.assertEqual(code,0);self.assertTrue(text.startswith('AEGIS OK'))
+        self.assertEqual(console.health_check(quiet,NOW+60)[0],2)
+
+    def test_cli_check_compare_and_entity_export(self):
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            old=pathlib.Path(folder)/'old.json';old.write_text(json.dumps(demo_data.earlier(NOW)))
+            table=pathlib.Path(folder)/'entities.csv'
+            done=subprocess.run([sys.executable,script,'--demo','--check'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,1);self.assertTrue(done.stdout.startswith('AEGIS ATTENTION'))
+            done=subprocess.run([sys.executable,script,'--data-file',str(old)+'.missing','--check'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,2)
+            done=subprocess.run([sys.executable,script,'--demo','--compare',str(old),'--snapshot','--width','100'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0);self.assertIn('NEW CASE',done.stdout);self.assertNotIn('\x1b',done.stdout)
+            done=subprocess.run([sys.executable,script,'--demo','--compare',str(old)+'.missing','--snapshot'],capture_output=True,text=True)
+            self.assertNotEqual(done.returncode,0);self.assertNotIn('Traceback',done.stderr)
+            done=subprocess.run([sys.executable,script,'--demo','--export-entities',str(table)],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0);self.assertEqual(table.stat().st_mode&0o777,0o600);self.assertIn('203.0.113.77',table.read_text())
+
 if __name__=='__main__':unittest.main()

@@ -38,6 +38,10 @@ The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KP
 
 ![AEGIS entities view listing addresses, accounts, paths and services with observation and case counts](aegis/assets/console-entities.png)
 
+**Changes [c] — what was recorded while you were away.** The console keeps the first snapshot it loaded as a baseline and lists new cases, changed assessments, collector transitions, new response receipts, grown evidence and newly named entities. `C` takes a new baseline; `--compare FILE` uses a snapshot saved earlier with `--save-snapshot`. A case that is no longer loaded left the bounded window — that is not a resolution.
+
+![AEGIS changes panel listing new cases, assessment changes, collector transitions and new response receipts since the earlier snapshot](aegis/assets/console-changes.png)
+
 <details>
 <summary><strong>Event stream [2]</strong> — normalized observations</summary>
 
@@ -111,6 +115,8 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | `/` | Filter the event and case panels by text (`Enter` applies, `Esc` clears). |
 | `f` | Cycle the severity filter: all, suspicious and above, errors only. |
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
+| `c`, `C` | Show what changed since the console opened (or since the `--compare` snapshot) / take a new baseline now. |
+| `r` | Rotate through the views automatically, for a wall display; `--rotate SECONDS` sets the interval (default 10, minimum 3). |
 | `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view). Mouse mode disables the terminal's own text selection, so it is off by default. |
 | `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
 
@@ -126,6 +132,10 @@ The text filter also matches the addresses, accounts, paths and applications nam
 | `--ascii` | Replace box-drawing and block characters with ASCII. Selected automatically when the output encoding is not UTF-8. |
 | `--entities` | Open the entity pivot; with `--snapshot`, print the full table. |
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
+| `--rotate SECONDS` | Switch to the next view every `SECONDS`. |
+| `--compare FILE` | With `--snapshot`, print what changed since a snapshot saved with `--save-snapshot`; in the live console, use that snapshot as the baseline for `c`. |
+| `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
+| `--export-entities FILE` | Write the entity table as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state, collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case. |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. |
@@ -565,6 +575,14 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-16 — Change tracking, related cases and health check
+
+- Add the **Changes** panel (`c`, `C`, `--compare FILE`): differences between an earlier snapshot and the current one — new cases, assessment changes, collector transitions, response receipts, evidence growth and newly named entities. It compares recorded state only and is not a live host-state check.
+- Incident chain: add a **Related cases** section listing loaded cases whose evidence names the same address, account, path, service or application. It is context only, not an evidence link.
+- Add `--check` (one-line summary with exit code 0/1/2 for cron or monitoring probes), `--export-entities` (CSV, formula cells neutralised, mode `0600`) and view rotation (`r`, `--rotate SECONDS`).
+- The footer now lists fewer keys so `?` and `q` stay visible at 124 columns; the full list is in the help overlay.
+- Validated offline only: **446 unit tests** pass. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-15 — Entity pivot, case selection and report export
 

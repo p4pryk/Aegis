@@ -101,6 +101,25 @@ def alerts(data,width,now,error=None):
     if data.get('correlation_overload'):add('ENROLLMENT','CASE ENROLLMENT REFUSED — historical coverage gap; [8] queue details')
     return rows
 
+def health_check(data,now,error=None):
+    """(exit code, one line): 0 nothing recorded needs attention, 1 attention, 2 state unavailable."""
+    from monitoring import visible_sources,audit_stream_counts
+    if error:return 2,'AEGIS UNAVAILABLE: event store could not be read'
+    if agent_state(data,now)[1]!='healthy':return 2,'AEGIS UNAVAILABLE: agent heartbeat is missing or stale'
+    reasons=[];spool=data.get('sensor_health',{}).get('audit_spool',{})
+    review=len(data.get('review_cases',[]))
+    if review:reasons.append(f'{review} item{"s" if review!=1 else ""} requiring review')
+    receipts=sum(r.get('state') in ('prepared','forward_uncertain','undo_running','undo_uncertain') or (r.get('last_state')=='refused' and r.get('state')!='restored') for r in data.get('responses',[]))
+    if receipts:reasons.append(f'{receipts} response receipt{"s" if receipts!=1 else ""} in an unconfirmed state')
+    bad=[s['name']+' '+s['status'] for s in visible_sources(data,now) if s['status'] in ('DOWN','STALE','MISSING','GAP','LAGGING','UNKNOWN')]
+    if bad:reasons.append('collectors: '+', '.join(bad))
+    if worker_state(data,now)[1]!='healthy':reasons.append('response worker not reporting')
+    if data.get('storage_health',{}).get('pressure'):reasons.append('storage pressure')
+    if spool.get('dropped',0) or audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending'):reasons.append('audit records lost or rejected')
+    if data.get('correlation_overload'):reasons.append('case enrollment refused')
+    if reasons:return 1,'AEGIS ATTENTION: '+'; '.join(safe(r) for r in reasons)
+    return 0,f"AEGIS OK: agent online, {len(data.get('cases',[]))} cases loaded, no recorded item needs attention"
+
 def model_state(data,now):
     model=data.get('model_health',{});status=model.get('status','MODEL UNAVAILABLE') if 0<=now-model.get('time',0)<45 else 'MODEL UNAVAILABLE'
     return model,status,'healthy' if status in ('IDLE','ANALYZING') else 'warning'
@@ -275,6 +294,14 @@ def chain_lines(data,width,case_id=None):
         else:
             from tui import highlight
             lines+=wrap_parts(highlight(text,level),width,level=level)
+    from entities_view import related
+    linked=related(data,case)
+    if linked:
+        lines+=[Line(' '*width)]+wrap_parts([('▍','accent'),('RELATED CASES','heading'),(' — share a recorded entity; context only, not an evidence link','dim')],width)
+        for other,shared in linked[:8]:
+            view=case_display(other);names=[(kind+' '+value).replace(' ','\xa0') for kind,value in shared[:4]]
+            lines+=wrap_parts([pill(view['label'],view['level']),('  '+view['kind_label'],'strong'),('  '+stamp(other.get('updated_at',0)),'dim'),('  shares ','dim'),(', '.join(names)+(f' +{len(shared)-4}' if len(shared)>4 else ''),'accent2'),('  '+str(other.get('id','')),'dim')],width,indent=4)
+        if len(linked)>8:lines+=wrap_parts([(f'{len(linked)-8} more related cases not listed.','dim')],width,indent=4)
     return lines
 
 def event_lines(data,width):
@@ -348,7 +375,7 @@ def source_lines(data,width,now):
 def help_lines(width):
     rows=[seg([('▍','accent'),('KEYS','heading')],width)]
     for keys,text in (('1 – 9, 0','switch view: overview, events, cases, chain, sources, responses, review, queue, insights, entities'),('Tab / Shift-Tab','next / previous view'),
-                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),('↑ ↓  Enter','in cases and entities: move the selection; Enter opens the chain or filters cases by the entity'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse wheel and tab clicks'),
+                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),('↑ ↓  Enter','in cases and entities: move the selection; Enter opens the chain or filters cases by the entity'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse wheel and tab clicks'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
                       ('/','filter events and cases by text; Enter applies, Esc clears'),('f','cycle severity filter: all → suspicious and above → errors only'),
                       ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
         rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
@@ -358,7 +385,7 @@ def help_lines(width):
     rows+=[Line(' '*width)]+wrap_parts([('This console is read-only. It never changes evidence, policy or host state; rollback remains a separate root-only command.','dim')],width)
     return rows
 
-KEYS=(('0-9','views'),('⇥','next'),('j/k','move'),('↵','open'),('n/p','case'),('s','sort'),('/','filter'),('f','severity'),('t','theme'),('space','pause'),('?','help'),('q','quit'))
+KEYS=(('0-9','views'),('⇥','next'),('j/k','move'),('↵','open'),('s','sort'),('c','changes'),('/','filter'),('f','severity'),('t','theme'),('?','help'),('q','quit'))
 
 def footer(width,prompt=None,note=''):
     if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
@@ -366,7 +393,7 @@ def footer(width,prompt=None,note=''):
     for key,label in KEYS:parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
-def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note=''):
+def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None):
     width=max(1,width);height=max(1,height);now=time.time() if now is None else now
     if width<32 or height<12:
         compact=[fit('◆ AEGIS / DEFENSE AGENT',width),fit('Enlarge the terminal window.',width)]
@@ -388,7 +415,11 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         hint=f'{applied+1}–{min(len(body),applied+visible)} of {len(body)}' if extent else ''
         lines.extend(panel(title,body[applied:applied+visible],width,rows,hint=hint,scroll=(applied,len(body))))
     inner=max(1,width-4)
-    if overlay:pane('HELP',help_lines(inner))
+    if overlay=='changes':
+        from compare_view import lines as change_lines,taken
+        since=taken(baseline or {})
+        pane('CHANGES · since '+(stamp(since) if since else 'no earlier snapshot'),change_lines(baseline,data,inner,now),[seg([(' Recorded differences against the earlier snapshot','dim'),('   c closes · C takes a new baseline','dim')],width)])
+    elif overlay:pane('HELP',help_lines(inner))
     elif mode=='both':
         top=tiles(data,width,now,history) if height>=28 and width>=76 else []
         lines.extend(top);lines.extend(telemetry(data,width,now,compact=not top));lines.append(source_strip(data,width,now))
@@ -513,6 +544,10 @@ def main():
     parser.add_argument('--export-html',metavar='FILE',help='Write a self-contained HTML rendering of every view and exit')
     parser.add_argument('--export-report',metavar='FILE',help='Write a Markdown incident report (all cases, or --case ID) and exit')
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
+    parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
+    parser.add_argument('--compare',metavar='FILE',help='Print what changed since a snapshot saved with --save-snapshot and exit; in the live console, use it as the baseline for c')
+    parser.add_argument('--check',action='store_true',help='Print a one-line health summary and exit 0 (ok), 1 (attention) or 2 (state unavailable)')
+    parser.add_argument('--rotate',type=int,metavar='SECONDS',help='Switch to the next view every SECONDS (minimum 3; r toggles)')
     parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
     parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
     args=parser.parse_args();data={};error=None
@@ -527,6 +562,17 @@ def main():
         return json.loads(open(args.data_file).read()) if args.data_file else read_snapshot(args.database,selected)
     try:data=load(args.case)
     except (OSError,ValueError,sqlite3.Error):error=True
+    baseline=None
+    if args.compare:
+        try:
+            baseline=json.loads(open(args.compare).read())
+            if not isinstance(baseline,dict):raise ValueError
+        except (OSError,ValueError):raise SystemExit('Comparison snapshot could not be read: '+args.compare)
+    elif args.demo:
+        from demo_data import earlier
+        baseline=earlier(time.time())
+    if args.check:
+        code,text=health_check(data,time.time(),error);print(text);raise SystemExit(code)
     size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
     ascii_only=args.ascii or 'utf' not in (getattr(sys.stdout,'encoding','') or '').lower()
     mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'insights' if args.insights else 'entities' if args.entities else 'chain' if args.case else 'both'
@@ -537,17 +583,25 @@ def main():
         for key,label in VIEWS:
             selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
             frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None,cursor=0 if key in ('cases','entities') else None)))
+        if baseline is not None:frames.append(('changes','Changes',render(data,width,height,'both',error=error,now=now,overlay='changes',baseline=baseline)))
         write_private(args.export_html,document(frames,args.theme,demo=args.demo,now=now));return
-    if args.export_report or args.save_snapshot:
+    if args.export_report or args.save_snapshot or args.export_entities:
         if error:raise SystemExit('Event store unavailable; nothing was written.')
         if args.export_report:
             from report_export import markdown
             write_private(args.export_report,markdown(data,time.time(),demo=args.demo,case_id=args.case))
         if args.save_snapshot:write_private(args.save_snapshot,json.dumps(data,default=str))
+        if args.export_entities:
+            from entities_view import csv_text
+            write_private(args.export_entities,csv_text(data))
         return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
         detail=mode!='both' and not args.view
-        output=report(data,width,mode,args.case,error) if detail else render(data,width,height,mode,error=error,case_id=args.case)
+        if args.compare:
+            from compare_view import lines as change_lines
+            if error:raise SystemExit('Event store unavailable; nothing to compare.')
+            output=logo(width)+source_heading(width,'CHANGES')+change_lines(baseline,data,width)
+        else:output=report(data,width,mode,args.case,error) if detail else render(data,width,height,mode,error=error,case_id=args.case)
         colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
         depth=color_depth()
         print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
@@ -556,6 +610,8 @@ def main():
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
     theme=args.theme;depth=color_depth();query='';severity=None;overlay=False;prompt=None;history=collections.deque(maxlen=240)
     modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
+    rotate=max(3,args.rotate) if args.rotate else 0;next_rotate=time.monotonic()+rotate
+    latest=lambda:next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
     def notable(snapshot):
         return {c.get('id'):(case_display(c)['label'],case_display(c)['kind_label']) for c in snapshot.get('cases',[]) if case_display(c)['level'] in ('warning','critical','defended')}
     def set_mouse(enabled):sys.stdout.write('\x1b[?1000h\x1b[?1006h' if enabled else '\x1b[?1000l\x1b[?1006l');sys.stdout.flush()
@@ -565,9 +621,10 @@ def main():
         tty.setcbreak(sys.stdin.fileno());sys.stdout.write('\x1b[?1049h\x1b[?25l');sys.stdout.flush()
         if mouse:set_mouse(True)
         known=notable(data)
+        if baseline is None and not error:baseline=data
         while True:
             size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
-            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=cursor if mode in ('cases','entities') else None,sort=sort,entity_type=entity_type,note=toast if time.monotonic()<toast_until else '')
+            lines=render(data,max(1,width-1),height,mode,paused,error,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=cursor if mode in ('cases','entities') else None,sort=sort,entity_type=entity_type,note=toast if time.monotonic()<toast_until else (f'rotate {rotate}s' if rotate else ''),baseline=baseline)
             offset=lines.offset;cursor=lines.cursor if mode in ('cases','entities') else cursor;state=([parts_of(line) for line in lines],theme)
             # Cursor home + erase each row: no appended lines, no scrollback growth.
             if state!=previous:
@@ -575,7 +632,7 @@ def main():
                 sys.stdout.flush();previous=state
             ready,_,_=select.select([sys.stdin],[],[],.2)
             if ready:
-                key=os.read(sys.stdin.fileno(),32)
+                key=os.read(sys.stdin.fileno(),32);next_rotate=time.monotonic()+rotate
                 click=re.fullmatch(rb'\x1b\[<(\d+);(\d+);(\d+)([Mm])',key)
                 if click:
                     # SGR mouse report: wheel scrolls, a press on the tab row switches view.
@@ -597,7 +654,10 @@ def main():
                 action=KEYMAP.get(key)
                 if key in (b'q',b'Q',b'\x03',b'\x04'):break
                 if key==b' ':paused=not paused
-                if key==b'?':overlay=not overlay;offset=0
+                if key==b'?':overlay=overlay is not True;offset=0
+                if key==b'c':overlay=False if overlay=='changes' else 'changes';offset=0
+                if key==b'C' and not error:baseline=data;toast='baseline taken';toast_until=time.monotonic()+3;previous=None
+                if key==b'r':rotate=0 if rotate else max(3,args.rotate or 10);next_rotate=time.monotonic()+rotate;toast='rotate '+(f'{rotate}s' if rotate else 'off');toast_until=time.monotonic()+3
                 if key==b'\x1b':overlay=False;query='';severity=None
                 if key==b't':theme=THEME_NAMES[(THEME_NAMES.index(theme)+1)%len(THEME_NAMES)]
                 if key==b'/':prompt=query;overlay=False
@@ -620,9 +680,13 @@ def main():
                     cursor=max(0,min(lines.items-1,{'up':cursor-1,'down':cursor+1,'pageup':cursor-10,'pagedown':cursor+10,'top':0,'bottom':lines.items-1}[action]))
                 elif action in ('up','down','pageup','pagedown','top','bottom'):
                     offset=max(0,min(lines.extent,{'up':offset-3,'down':offset+3,'pageup':offset-page,'pagedown':offset+page,'top':0,'bottom':lines.extent}[action]))
+            if rotate and not paused and prompt is None and not overlay and time.monotonic()>=next_rotate:
+                mode=modes[(modes.index(mode)+1)%len(modes)];offset=0;cursor=0;next_rotate=time.monotonic()+rotate
+                if mode=='chain' and not selected:selected=latest()
             if not paused and time.monotonic()>=next_poll:
                 try:
                     data=load(selected);error=None
+                    if baseline is None:baseline=data
                     history.append(data.get('sensor_health',{}).get('records_per_second',0) or 0)
                     current=notable(data);fresh=[current[k] for k in current if known is not None and (k not in known or known[k][0]!=current[k][0])]
                     if fresh:

@@ -23,6 +23,46 @@ def classify(subject):
     return ('account', subject) if subject and subject != '--' else (None, None)
 
 
+def named(case):
+    """(type, value, event time) for every entity the evidence of one case names."""
+    evidence = decoded(case.get('evidence_json'), {}) or {}
+    for event in evidence.get('events', []) if isinstance(evidence, dict) else []:
+        if not isinstance(event, dict): continue
+        details = event.get('details') or {}; when = event.get('event_time')
+        if not isinstance(details, dict): details = {}
+        seen = set()
+        if details.get('ip'): seen.add(('address', str(details['ip'])))
+        for field in ACCOUNT_FIELDS:
+            if details.get(field): seen.add(('account', str(details[field])))
+        if details.get('path'): seen.add(('path', str(details['path'])))
+        if details.get('application'): seen.add(('application', str(details['application'])))
+        if not details.get('application'): seen.add(classify(event.get('subject', '')))
+        for kind, value in seen:
+            if kind and value not in (None, ''): yield kind, value, when
+
+
+def related(data, case):
+    """[(other case, [(type, value)])]: loaded cases whose evidence names an entity this case names."""
+    own = {(kind, value) for kind, value, _ in named(case)}; out = []
+    for other in data.get('cases', []):
+        if other.get('id') == case.get('id'): continue
+        shared = sorted(own & {(kind, value) for kind, value, _ in named(other)})
+        if shared: out.append((other, shared))
+    return sorted(out, key=lambda pair: (-len(pair[1]), -(pair[0].get('updated_at') or 0)))
+
+
+def csv_text(data):
+    """Entity table as CSV. Cells that a spreadsheet would read as a formula are neutralised."""
+    import csv, datetime, io
+    guard = lambda value: "'"+value if str(value)[:1] in ('=', '+', '-', '@', '\t', '\r') else str(value)
+    stream = io.StringIO(); writer = csv.writer(stream, lineterminator='\n')
+    writer.writerow(('type', 'entity', 'observations', 'cases', 'worst_level', 'last_seen_utc'))
+    for row in extract(data):
+        last = datetime.datetime.fromtimestamp(row['last'], datetime.timezone.utc).isoformat(timespec='seconds') if row['last'] else ''
+        writer.writerow((row['type'], guard(row['value'].replace('\n', ' ')), row['events'], row['cases'], row['level'], last))
+    return stream.getvalue()
+
+
 def extract(data):
     """[{type, value, events, cases, level, last}] ordered by severity, case count and volume."""
     found = {}
@@ -40,19 +80,8 @@ def extract(data):
         note(kind, value, event_display(event)['level'], event.get('time'))
     for case in data.get('cases', []):
         level = case_display(case)['level']
-        evidence = decoded(case.get('evidence_json'), {}) or {}
-        for event in evidence.get('events', []) if isinstance(evidence, dict) else []:
-            if not isinstance(event, dict): continue
-            details = event.get('details') or {}; when = event.get('event_time')
-            seen = set()
-            if details.get('ip'): seen.add(('address', details['ip']))
-            for field in ACCOUNT_FIELDS:
-                if details.get(field): seen.add(('account', details[field]))
-            if details.get('path'): seen.add(('path', details['path']))
-            if details.get('application'): seen.add(('application', details['application']))
-            if not details.get('application'): seen.add(classify(event.get('subject', '')))
-            # Evidence events are counted once per case, never added to the observation volume.
-            for kind, value in seen: note(kind, value, level, when, case.get('id'), count=False)
+        # Evidence events are counted once per case, never added to the observation volume.
+        for kind, value, when in named(case): note(kind, value, level, when, case.get('id'), count=False)
     rows = [dict(row, cases=len(row['cases'])) for row in found.values()]
     return sorted(rows, key=lambda r: (-RANK[r['level']], -r['cases'], -r['events'], r['type'], r['value']))
 

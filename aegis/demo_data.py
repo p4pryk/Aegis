@@ -73,7 +73,7 @@ def cases(now):
     # 1. SQL injection → application account job → kernel-confirmed account: defended.
     t = now-31
     a = event('sqli-request', t, 'http_sqli_signature', 'aegis-target.service', source='journald', ip=ATTACKER, method='POST', status=200, request_id='req-7f3a91')
-    b = event('sqli-bypass', t+.2, 'sql_auth_bypass', 'admin', ip=ATTACKER, request_id='req-7f3a91', outcome='success', application='aegis-target')
+    b = event('sqli-bypass', t+.2, 'sql_auth_bypass', 'admin', user='admin', ip=ATTACKER, request_id='req-7f3a91', outcome='success', application='aegis-target')
     c = event('sqli-job', t+3.1, 'app_account_job', 'svc_backup', ip=ATTACKER, request_id='req-81c2d0', operation='create_account', pid=4312, boot_id=BOOT)
     d = event('sqli-exec', t+3.3, 'process_exec', '/usr/sbin/useradd', exe='/usr/sbin/useradd', pid=4319, ppid=4312, start_ticks=918822, parent_start_ticks=918410, boot_id=BOOT, uid='0')
     e = event('sqli-account', t+3.4, 'account_created', 'svc_backup', acct='svc_backup', id='1007', pid=4319, start_ticks=918822, boot_id=BOOT)
@@ -170,3 +170,18 @@ def snapshot(now):
         'queue_available': True, 'queue_counts': {'collecting': 0, 'awaiting_analysis': 1},
         'queue_rows': [{'id': waiting['id'], 'kind': waiting['kind'], 'subject': waiting['subject'], 'version': 2, 'updated_at': now-52, 'queued_at': now-52, 'boot_id': BOOT, 'reason': 'ANALYZING', 'actions': 0, 'root_id': None, 'part': None}],
     }
+
+
+def earlier(now, age=900):
+    """The synthetic host a quarter of an hour before ``snapshot(now)``: fewer cases, healthy collectors."""
+    data = snapshot(now-age); listed = data['cases']
+    gone = {listed[0]['id'], listed[3]['id']}
+    kept = [dict(c) for c in listed if c['id'] not in gone]
+    spray = kept[0]; evidence = json.loads(spray['evidence_json']); evidence['events'] = evidence['events'][:4]
+    ids = {e['event_id'] for e in evidence['events']}; evidence['edges'] = [e for e in evidence['edges'] if e['from'] in ids and e['to'] in ids]
+    spray.update(status='awaiting_analysis', analysis_json='{}', evidence_json=json.dumps(evidence), queue_reason='ANALYZING')
+    data['cases'] = kept; data['responses'] = data['responses'][2:]; data['response_steps'] = []
+    data['review_cases'] = [c for c in data['review_cases'] if c['status'] == 'analysis_error']
+    for source in data['sensor_health']['sources']:
+        if source['status'] in ('LAGGING', 'GAP'): source.update(status='LIVE', pending=0, lag_seconds=0, reason='Collector is alive; intake is current')
+    return data
