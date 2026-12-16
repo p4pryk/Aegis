@@ -42,6 +42,14 @@ The console was redesigned on **2026-12-15**: a gradient wordmark, a tab bar, KP
 
 ![AEGIS changes panel listing new cases, assessment changes, collector transitions and new response receipts since the earlier snapshot](aegis/assets/console-changes.png)
 
+**Timeline [T] — every loaded case on one time axis.** One lane per case, then all case evidence in recorded order with the gap since the previous event. Closeness in time is not an evidence link.
+
+![AEGIS timeline with one lane per case and the merged chronological evidence list](aegis/assets/console-timeline.png)
+
+**Event detail [2, then Enter] — the recorded fields of one observation** and the loaded cases that name its subject.
+
+![AEGIS event detail panel showing the recorded fields of one observation and the cases naming its subject](aegis/assets/console-event.png)
+
 <details>
 <summary><strong>Event stream [2]</strong> — normalized observations</summary>
 
@@ -108,7 +116,9 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | Key | Action |
 | --- | --- |
 | `1`–`9`, `0`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
-| `↑` `↓`, `Enter` | In Cases and Entities: move the selection; `Enter` opens the selected incident chain, or filters cases by the selected entity. |
+| `↑` `↓`, `Enter` | In Events, Cases and Entities: move the selection; `Enter` shows the recorded fields of the event, opens the selected incident chain, or filters cases by the selected entity. |
+| `x`, `y` | Cases: pin the selected case to the top of the list (this console session only; nothing is stored). `y` asks the terminal to copy the selected case id or entity (OSC 52; terminals that do not support it ignore the request). |
+| `T` | Timeline: the evidence of every loaded case on one time axis. |
 | `s` | Cases: cycle the sort order (recent, severity, evidence size). Entities: cycle the entity type. |
 | `j` `k`, arrows, `PgUp` `PgDn`, `g` `G` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
 | `n` `p` | Select the next or previous incident in the chain view. |
@@ -135,6 +145,10 @@ The text filter also matches the addresses, accounts, paths and applications nam
 | `--rotate SECONDS` | Switch to the next view every `SECONDS`. |
 | `--compare FILE` | With `--snapshot`, print what changed since a snapshot saved with `--save-snapshot`; in the live console, use that snapshot as the baseline for `c`. |
 | `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
+| `--find TEXT` | Print the loaded cases, entities, events and response receipts that mention `TEXT`. Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
+| `--follow` | No interface: print one line per recorded change (new case, assessment change, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` the first comparison is against that snapshot. |
+| `--json` | JSON output for `--check`, for `--compare` with `--snapshot`, and for `--follow` (one object per line). |
+| `--timeline` | With `--snapshot`, print the timeline. |
 | `--export-entities FILE` | Write the entity table as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state, collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case. |
@@ -575,6 +589,15 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-16 — Timeline, event detail, follow mode and search
+
+- Add the **Timeline** panel (`T`, `--timeline`): one lane per loaded case on a shared time axis, then all case evidence in recorded order with gaps.
+- Events view: arrow-key selection; `Enter` opens an **event detail** panel with every recorded field and the loaded cases that name the subject. Long hexadecimal identifiers are redacted as elsewhere.
+- Cases view: `x` pins a case to the top for the current session; `y` asks the terminal to copy the selected case id or entity.
+- Add `--follow` (headless change stream, one line per change), `--find TEXT` (grep-like search of the loaded snapshot with an exit code) and `--json` for `--check`, `--compare` and `--follow`.
+- Reports: each case lists related cases (context only); with `--compare FILE`, the report adds a "Changes since" section.
+- Validated offline only: **453 unit tests** pass. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-16 — Change tracking, related cases and health check
 

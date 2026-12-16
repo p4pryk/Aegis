@@ -244,4 +244,93 @@ class ConsoleVisuals(unittest.TestCase):
             done=subprocess.run([sys.executable,script,'--demo','--export-entities',str(table)],capture_output=True,text=True)
             self.assertEqual(done.returncode,0);self.assertEqual(table.stat().st_mode&0o777,0o600);self.assertIn('203.0.113.77',table.read_text())
 
+    def test_timeline_places_every_case_event_in_recorded_order(self):
+        import timeline_view
+        lanes,merged=timeline_view.gather(self.data)
+        self.assertEqual(len(lanes),6);self.assertEqual([lane['tag'] for lane in lanes],list('ABCDEF'))
+        self.assertEqual(len(merged),sum(len(json.loads(c['evidence_json'])['events']) for c in self.data['cases']))
+        self.assertEqual([row[0] for row in merged],sorted(row[0] for row in merged))
+        for width in (60,100,124):
+            self.assertTrue(all(tui.cells(line)==width for line in timeline_view.lines(self.data,width)),width)
+        text='\n'.join(timeline_view.lines(self.data,110))
+        self.assertIn('CASE LANES',text);self.assertIn('not an evidence link',text)
+        self.assertIn('No case evidence','\n'.join(timeline_view.lines({},80)))
+        self.assertIn('No case evidence','\n'.join(timeline_view.lines({'cases':[{'id':'x','evidence_json':'{"events":[{"event_time":"bad"},7]}'}]},80)))
+        for width,height in ((124,40),(46,20)):
+            frame=console.render(self.data,width,height,'both',now=NOW,overlay='timeline')
+            self.assertEqual(len(frame),height);self.assertTrue(all(tui.cells(line)==width for line in frame))
+        self.assertEqual(timeline_view.duration(59),'59s');self.assertEqual(timeline_view.duration(125),'2m 05s');self.assertEqual(timeline_view.duration(7260),'2h 01m')
+
+    def test_event_selection_and_detail_show_recorded_fields(self):
+        events=console.ordered_events(self.data)
+        for width in (124,60):
+            frame=console.render(self.data,width,40,'events',now=NOW,cursor=3)
+            self.assertIs(frame.picked,events[3]);self.assertEqual(frame.items,len(events));self.assertIn('▶','\n'.join(frame))
+            self.assertEqual(console.render(self.data,width,40,'events',now=NOW,cursor=999).cursor,len(events)-1)
+        self.assertIsNone(console.render(self.data,124,40,'events',now=NOW).picked)
+        last=console.render(self.data,124,24,'events',now=NOW,cursor=len(events)-1)
+        self.assertIn('▶','\n'.join(last));self.assertGreater(last.offset,0)
+        event={'time':NOW,'source':'sshd','kind':'ssh_auth_failure','subject':demo_data.SPRAYER,'description':'<b>x</b> '+'a'*40,'id':'e1','extra':5,'nested':{'a':1}}
+        text='\n'.join(console.event_detail(self.data,event,100))
+        for word in ('time (UTC)','sshd','ssh_auth_failure',demo_data.SPRAYER,'[identifier redacted]','extra','CASES NAMING THIS SUBJECT','SSH authentication activity'):self.assertIn(word,text)
+        self.assertNotIn('nested',text)
+        self.assertIn('No loaded case names','\n'.join(console.event_detail(self.data,{},100)))
+        frame=console.render(self.data,124,40,'events',now=NOW,overlay='event',detail=event)
+        self.assertEqual(len(frame),40);self.assertIn('recorded observation','\n'.join(frame))
+
+    def test_pinned_cases_sort_first_and_are_marked(self):
+        ids=[c['id'] for c in console.ordered_cases(self.data)]
+        self.assertEqual([c['id'] for c in console.ordered_cases(self.data,'recent',{ids[4]})],[ids[4]]+ids[:4]+ids[5:])
+        self.assertEqual([c['id'] for c in console.ordered_cases(self.data,'recent',{'unknown'})],ids)
+        frame=console.render(self.data,124,40,'cases',now=NOW,cursor=0,pins={ids[4]})
+        self.assertEqual(frame.picked,ids[4]);text='\n'.join(frame);self.assertIn('★',text);self.assertIn('Pinned',text)
+        self.assertNotIn('★','\n'.join(console.render(self.data,124,40,'cases',now=NOW,cursor=0)))
+        self.assertNotIn('★','\n'.join(tui.plain(line,True) for line in frame))
+
+    def test_change_records_are_single_lines_and_json_ready(self):
+        import compare_view
+        rows=compare_view.changes(demo_data.earlier(NOW),self.data)
+        for row in rows:
+            line,record=console.change_record(row,NOW)
+            self.assertNotIn('\n',line);self.assertTrue(line.startswith('2027-01-15T08:00:00Z '));json.dumps(record)
+            self.assertEqual(record['level'],row['level']);self.assertEqual('case' in record,bool(row['case']))
+        self.assertIn('new_case',{console.change_record(row,NOW)[1]['change'] for row in rows})
+
+    def test_report_lists_related_cases_and_changes(self):
+        text=report_export.markdown(self.data,NOW,baseline=demo_data.earlier(NOW))
+        self.assertIn('Related (context only)',text);self.assertIn('## Changes since',text);self.assertIn('**NEW CASE**',text)
+        self.assertNotIn('## Changes since',report_export.markdown(self.data,NOW))
+        self.assertNotIn('## Changes since',report_export.markdown(self.data,NOW,case_id=self.data['cases'][0]['id'],baseline=demo_data.earlier(NOW)))
+
+    def test_cli_json_timeline_and_follow(self):
+        import signal
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            old=pathlib.Path(folder)/'old.json';old.write_text(json.dumps(demo_data.earlier(NOW)))
+            done=subprocess.run([sys.executable,script,'--demo','--check','--json'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,1);self.assertEqual(json.loads(done.stdout)['status'],'attention')
+            done=subprocess.run([sys.executable,script,'--demo','--compare',str(old),'--snapshot','--json'],capture_output=True,text=True)
+            self.assertIn('new_case',{row['change'] for row in json.loads(done.stdout)})
+            done=subprocess.run([sys.executable,script,'--demo','--snapshot','--timeline','--width','100'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0);self.assertIn('RECORDED ORDER',done.stdout)
+            child=subprocess.Popen([sys.executable,script,'--demo','--compare',str(old),'--follow','--json'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            try:
+                first=json.loads(child.stdout.readline());self.assertIn('change',first);self.assertIn('level',first)
+                child.send_signal(signal.SIGTERM);_,errors=child.communicate(timeout=10)
+            finally:
+                if child.poll() is None:child.kill()
+            self.assertEqual(child.returncode,0);self.assertNotIn('Traceback',errors)
+
+    def test_find_reports_every_place_a_text_is_mentioned(self):
+        lines,hits=console.find_lines(self.data,demo_data.ATTACKER,100);text='\n'.join(lines)
+        self.assertGreaterEqual(hits,3);self.assertTrue(all(tui.cells(line)==100 for line in lines))
+        for word in ('CASES','ENTITIES','EVENTS','RESPONSE RECEIPTS','SQL injection account chain','block_ip','not evidence of absence'):self.assertIn(word,text)
+        self.assertEqual(console.find_lines(self.data,'no-such-text-anywhere',100)[1],0)
+        self.assertEqual(console.find_lines(self.data,'  ',100)[1],0);self.assertEqual(console.find_lines({},'x',100)[1],0)
+        script=str(pathlib.Path(console.__file__))
+        done=subprocess.run([sys.executable,script,'--demo','--find','svc_backup','--width','100'],capture_output=True,text=True)
+        self.assertEqual(done.returncode,0);self.assertIn('quarantine_account',done.stdout);self.assertNotIn('\x1b',done.stdout)
+        self.assertEqual(subprocess.run([sys.executable,script,'--demo','--find','no-such-text'],capture_output=True).returncode,1)
+        self.assertEqual(subprocess.run([sys.executable,script,'--database','/nonexistent/x.db','--find','a'],capture_output=True).returncode,2)
+
 if __name__=='__main__':unittest.main()
