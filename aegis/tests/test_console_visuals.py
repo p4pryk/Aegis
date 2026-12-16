@@ -333,4 +333,79 @@ class ConsoleVisuals(unittest.TestCase):
         self.assertEqual(subprocess.run([sys.executable,script,'--demo','--find','no-such-text'],capture_output=True).returncode,1)
         self.assertEqual(subprocess.run([sys.executable,script,'--database','/nonexistent/x.db','--find','a'],capture_output=True).returncode,2)
 
+    def test_snapshot_schema_keeps_well_formed_data_and_drops_the_rest(self):
+        import random,snapshot_schema
+        def canon(value):
+            if isinstance(value,dict):return {k:canon(v) for k,v in value.items() if v is not None}
+            if isinstance(value,list):return [canon(v) for v in value]
+            if isinstance(value,str) and value[:1] in '{[':
+                try:return canon(json.loads(value))
+                except ValueError:return value
+            return value
+        for data in (self.data,demo_data.earlier(NOW),dict(self.data,correlation_overload={'time':NOW-5,'rejections':3})):
+            self.assertEqual(canon(snapshot_schema.normalize(data)),canon(data))
+        for bad in (None,[],'x',5):self.assertEqual(snapshot_schema.normalize(bad),{})
+        cleaned=snapshot_schema.normalize({'cases':[{'id':'a','updated_at':'soon','evidence_json':'{"events":[{"event_id":"e","event_time":1e99,"kind":"k"},{"event_id":"f","event_time":5,"kind":"k","details":[1]}],"edges":"x"}','analysis_json':'not json','result_json':'[3,{"action":"text"}]'},{'kind':'no id'},7],
+                                           'observations':[{'time':float('nan'),'subject':{'a':1}},None],'sensor_health':{'sources':[{'name':'S'},{'name':'T','status':'LIVE','pending':'many'}],'time':[]},'heartbeat':'up','model_health':{'cap':'forty','status':7}})
+        case=cleaned['cases'][0];evidence=json.loads(case['evidence_json'])
+        self.assertEqual(len(cleaned['cases']),1);self.assertEqual(case['updated_at'],0)
+        self.assertEqual([e['event_id'] for e in evidence['events']],['f']);self.assertEqual(evidence['events'][0]['details'],{});self.assertEqual(evidence['edges'],[])
+        self.assertEqual(json.loads(case['analysis_json']),{});self.assertEqual(json.loads(case['result_json']),[{}])
+        self.assertEqual(cleaned['observations'],[{'time':0,'source':'--','kind':'unknown','subject':'--','description':''}])
+        self.assertEqual(cleaned['sensor_health'],{'sources':[{'name':'T','status':'LIVE'}]});self.assertNotIn('heartbeat',cleaned)
+        self.assertEqual(cleaned['model_health'],{'status':'7'})
+        junk=[None,'',0,-1,1e308,float('nan'),'x'*300,[],{},[None],{'a':None},'\x1b[31m\n','{"events":"no"}','[1,2]','not json',True,{'events':[None,5,{'event_time':'x'}]}]
+        def mutate(value,rng):
+            if rng.random()<.07:return rng.choice(junk)
+            if isinstance(value,dict):return {k:mutate(v,rng) for k,v in value.items() if rng.random()>.04}
+            if isinstance(value,list):return [mutate(v,rng) for v in value if rng.random()>.04]
+            if isinstance(value,str) and value[:1] in ('{','[') and rng.random()<.5:return json.dumps(mutate(json.loads(value),rng))
+            return value
+        for seed in range(25):
+            rng=random.Random(seed);data=snapshot_schema.normalize(mutate(demo_data.snapshot(NOW),rng));old=snapshot_schema.normalize(mutate(demo_data.earlier(NOW),rng))
+            for mode in MODES:self.assertEqual(len(console.render(data,100,30,mode,now=NOW,cursor=2,query='a',pins={'x'})),30,(seed,mode))
+            for overlay in ('changes','timeline','event',True):self.assertEqual(len(console.render(data,100,30,'both',now=NOW,overlay=overlay,baseline=old,detail={})),30,(seed,overlay))
+            for mode in ('chain','sources','insights','entities','queue','responses','review'):console.report(data,100,mode,None,None,NOW)
+            report_export.markdown(data,NOW,baseline=old);console.health_check(data,NOW);console.find_lines(data,'a',90);entities_view.csv_text(data)
+
+    def test_cli_survives_a_damaged_snapshot_file(self):
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            damaged=pathlib.Path(folder)/'damaged.json'
+            damaged.write_text(json.dumps({'cases':[{'id':5,'evidence_json':'{"events":[1,{"event_id":"e","event_time":"x"}]}'},'x'],'observations':'none','sensor_health':{'sources':[3,{'name':'A','status':None}]},'responses':[{'action':{'a':1},'updated_at':'never'}],'heartbeat':[1]}))
+            for extra in (['--snapshot'],['--snapshot','--view','cases'],['--snapshot','--sources'],['--snapshot','--responses'],['--snapshot','--timeline'],['--snapshot','--entities'],['--find','a'],['--check'],['--compare',str(damaged),'--snapshot'],['--export-report',str(pathlib.Path(folder)/'r.md')]):
+                done=subprocess.run([sys.executable,script,'--data-file',str(damaged),'--width','100','--height','30']+extra,capture_output=True,text=True)
+                self.assertNotIn('Traceback',done.stderr,extra);self.assertIn(done.returncode,(0,1,2),extra)
+            listed=pathlib.Path(folder)/'list.json';listed.write_text('[1,2]')
+            done=subprocess.run([sys.executable,script,'--data-file',str(listed),'--snapshot','--width','100'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0);self.assertIn('DATA UNAVAILABLE',done.stdout)
+
+    def test_screen_rows_map_back_to_selectable_items(self):
+        for mode in ('events','cases','entities'):
+            for cursor in (0,4):
+                frame=console.render(self.data,124,30,mode,now=NOW,cursor=cursor)
+                hits=[console.item_at(frame,row) for row in range(len(frame))]
+                marked=next(row for row,line in enumerate(frame) if '▶' in line)
+                self.assertEqual(hits[marked],frame.cursor,(mode,cursor))
+                found=[hit for hit in hits if hit is not None];self.assertEqual(found,sorted(found));self.assertGreaterEqual(len(set(found)),2)
+                self.assertTrue(all(hit is None for hit in hits[:frame.origin]+hits[-3:]))
+        last=console.render(self.data,124,24,'events',now=NOW,cursor=59)
+        self.assertEqual(console.item_at(last,next(row for row,line in enumerate(last) if '▶' in line)),59)
+        for frame in (console.render(self.data,124,30,'both',now=NOW),console.render(self.data,124,30,'cases',now=NOW,cursor=0,overlay=True),console.render(self.data,30,10,'cases',now=NOW,cursor=0)):
+            self.assertTrue(all(console.item_at(frame,row) is None for row in range(len(frame))))
+
+    def test_saved_snapshot_is_shown_as_recorded_and_labelled(self):
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            saved=pathlib.Path(folder)/'saved.json';saved.write_text(json.dumps(self.data))
+            run=lambda *extra:subprocess.run([sys.executable,script,'--data-file',str(saved),'--width','124','--height','40']+list(extra),capture_output=True,text=True)
+            frame=run('--snapshot').stdout
+            self.assertIn('AGENT ONLINE',frame);self.assertNotIn('CHECK AGENT',frame);self.assertIn('saved snapshot · 2027-01-15 08:00:00 UTC',frame)
+            sources=run('--snapshot','--sources').stdout
+            self.assertIn('LAGGING',sources);self.assertNotIn('Core health expired',sources);self.assertIn('not a live view',sources)
+            check=run('--check');self.assertEqual(check.returncode,1);self.assertIn('saved snapshot',check.stdout)
+            bare=pathlib.Path(folder)/'bare.json';bare.write_text(json.dumps({'cases':self.data['cases']}))
+            text=subprocess.run([sys.executable,script,'--data-file',str(bare),'--snapshot','--width','124','--height','40'],capture_output=True,text=True).stdout
+            self.assertIn('CHECK AGENT',text);self.assertNotIn('saved snapshot',text)
+
 if __name__=='__main__':unittest.main()

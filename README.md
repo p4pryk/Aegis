@@ -127,7 +127,7 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
 | `c`, `C` | Show what changed since the console opened (or since the `--compare` snapshot) / take a new baseline now. |
 | `r` | Rotate through the views automatically, for a wall display; `--rotate SECONDS` sets the interval (default 10, minimum 3). |
-| `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view). Mouse mode disables the terminal's own text selection, so it is off by default. |
+| `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view, a click on a row in Events, Cases or Entities selects it and a second click opens it). Mouse mode disables the terminal's own text selection, so it is off by default. |
 | `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
 
 The text filter also matches the addresses, accounts, paths and applications named in a case's evidence, and highlights its matches. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
@@ -152,7 +152,7 @@ The text filter also matches the addresses, accounts, paths and applications nam
 | `--export-entities FILE` | Write the entity table as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state, collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case. |
-| `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. |
+| `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
 ```bash
 python3 aegis/console.py --demo
@@ -589,6 +589,15 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-16 — Robust snapshot files, mouse selection and lighter redraws
+
+- `--data-file` and `--compare` now pass the file through a shape check (`snapshot_schema.py`): malformed rows and fields are dropped and render as missing data instead of stopping the console. Found by fuzzing every view with damaged snapshots; the same fuzz now runs as a unit test.
+- A saved snapshot is shown as of the time it was taken and labelled `saved snapshot` with that time, so it no longer reads as "agent not responding" merely because it is old. `--check` on a saved file reports the state recorded then and says so.
+- Mouse mode: a click selects a row in Events, Cases and Entities; a second click opens it.
+- The live loop redraws only when an input to the frame changed (data, key, size, clock second), instead of five times a second.
+- Fix a `KeyError` in the Sources view when an application source reports partial counters.
+- Validated offline only: **457 unit tests** pass. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-16 — Timeline, event detail, follow mode and search
 
