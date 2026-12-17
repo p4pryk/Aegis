@@ -77,7 +77,8 @@ def changes(old, new):
 
 
 def lines(old, new, width, now=None):
-    found = changes(old or {}, new or {}); out = []
+    # Without an earlier snapshot there is nothing to compare; listing everything as new would mislead.
+    found = changes(old, new or {}) if old else []; out = []
     start, end = taken(old or {}), taken(new or {})
     gap = ('\xa0\xa0 ', 'neutral')
     span = [('Earlier\xa0', 'dim'), (stamp(start) if start else '--', 'strong'), gap, ('Later\xa0', 'dim'), (stamp(end) if end else '--', 'strong'), gap, ('Differences\xa0', 'dim'), (str(len(found)), 'strong')]

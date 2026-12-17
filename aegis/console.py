@@ -457,12 +457,26 @@ def help_lines(width):
     rows+=[Line(' '*width)]+wrap_parts([('This console is read-only. It never changes evidence, policy or host state; rollback remains a separate root-only command.','dim')],width)
     return rows
 
-KEYS=(('0-9','views'),('⇥','next'),('j/k','move'),('↵','open'),('s','sort'),('c','changes'),('/','filter'),('f','severity'),('t','theme'),('?','help'),('q','quit'))
+# Footer hints: the keys that act on the current view first, then general ones that are dropped when the row is too narrow.
+VIEW_KEYS={'events':(('↑↓','select'),('↵','fields')),'cases':(('↑↓','select'),('↵','chain'),('x','pin'),('y','copy'),('s','sort')),
+           'entities':(('↑↓','select'),('↵','filter cases'),('s','type'),('y','copy')),'chain':(('n/p','case'),('j/k','scroll'),('y','copy')),
+           'overlay':(('j/k','scroll'),('Esc','close'))}
+EXTRA_KEYS=(('/','filter'),('c','changes'),('T','timeline'),('f','severity'),('t','theme'),('⇥','next'))
+KEYS=(('0-9','views'),)+tuple(k for group in VIEW_KEYS.values() for k in group)+EXTRA_KEYS+(('?','help'),('q','quit'))
 
-def footer(width,prompt=None,note=''):
+def footer_keys(width,mode='both',note=''):
+    fixed=[('0-9','views')]+list(VIEW_KEYS.get(mode,(('j/k','scroll'),)));tail=[('?','help'),('q','quit')];extras=list(EXTRA_KEYS)
+    size=lambda items:sum(cells(key)+cells(label)+5 for key,label in items)
+    room=width-(cells(note)+2 if note else 0)
+    while extras and size(fixed+extras+tail)>room:extras.pop()
+    while len(fixed)>1 and size(fixed+tail)>room:fixed.pop()
+    if size(fixed+tail)>room:fixed=[]
+    return fixed+extras+tail
+
+def footer(width,prompt=None,note='',mode='both'):
     if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
     parts=[]
-    for key,label in KEYS:parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
+    for key,label in footer_keys(width,mode,note):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
 def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None,pins=(),detail=None):
@@ -558,7 +572,7 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         pane(TITLES[mode],decorate(history_lines(data,inner,mode=='review'),inner),context)
     lines=lines[:max(0,height-2)]
     lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
-    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''))
+    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),'overlay' if overlay else mode)
     frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
     if query and not overlay and mode in ('both','events','cases'):
         first=tab_row+2
@@ -612,7 +626,22 @@ def report(data,width,mode,case_id=None,error=None,now=None):
     if error:output+=wrapped('Event store unavailable; '+('queue' if mode=='queue' else 'review')+' coverage is incomplete.',width,'critical')
     return output
 
+MOVES=('up','down','pageup','pagedown','top','bottom')
 KEYMAP={b'\x1b[A':'up',b'\x1bOA':'up',b'k':'up',b'\x1b[B':'down',b'\x1bOB':'down',b'j':'down',b'\x1b[5~':'pageup',b'\x1b[6~':'pagedown',b'\x1b[H':'top',b'g':'top',b'\x1b[F':'bottom',b'G':'bottom',b'\t':'next',b'\x1b[Z':'previous'}
+
+def split_keys(data):
+    """One read can carry several keys (fast typing, a paste, a wheel burst): return them one by one."""
+    keys=[];i=0
+    while i<len(data):
+        if data[i]==0x1b and data[i+1:i+2]==b'[':
+            j=i+2
+            while j<len(data) and not 0x40<=data[j]<=0x7e:j+=1
+            keys.append(data[i:j+1]);i=j+1
+        elif data[i]==0x1b and data[i+1:i+2]==b'O' and i+2<len(data):keys.append(data[i:i+3]);i+=3
+        elif data[i]>=0xc0:
+            size=2 if data[i]<0xe0 else 3 if data[i]<0xf0 else 4;keys.append(data[i:i+size]);i+=size
+        else:keys.append(data[i:i+1]);i+=1
+    return keys
 
 def main():
     parser=argparse.ArgumentParser(description='AEGIS Defense Agent: live terminal interface')
@@ -634,6 +663,7 @@ def main():
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
     parser.add_argument('--compare',metavar='FILE',help='Print what changed since a snapshot saved with --save-snapshot and exit; in the live console, use it as the baseline for c')
+    parser.add_argument('--since-last',metavar='FILE',help='Compare against the snapshot kept in FILE from the previous run, then replace FILE with the current snapshot when the run ends')
     parser.add_argument('--check',action='store_true',help='Print a one-line health summary and exit 0 (ok), 1 (attention) or 2 (state unavailable)')
     parser.add_argument('--rotate',type=int,metavar='SECONDS',help='Switch to the next view every SECONDS (minimum 3; r toggles)')
     parser.add_argument('--find',metavar='TEXT',help='Print the loaded cases, entities, events and response receipts that mention TEXT; exit 0 on a match, 1 on none, 2 if the store is unreadable')
@@ -644,10 +674,10 @@ def main():
     parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
     parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
     args=parser.parse_args();data={};error=None
-    def write_private(path,text):
+    def write_private(path,text,quiet=False):
         # Exports carry the same case text as the terminal; create them owner-only.
         with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),'w',encoding='utf-8') as stream:stream.write(text)
-        print('Wrote '+path)
+        if not quiet:print('Wrote '+path)
     def load(selected=None):
         if args.demo:
             from demo_data import snapshot
@@ -678,6 +708,15 @@ def main():
             if not isinstance(baseline,dict):raise ValueError
             baseline=normalize(baseline)
         except (OSError,ValueError,RecursionError):raise SystemExit('Comparison snapshot could not be read: '+args.compare)
+    elif args.since_last:
+        # The first run has no earlier file; a damaged one is reported instead of being silently replaced.
+        from snapshot_schema import normalize
+        try:
+            baseline=json.loads(open(args.since_last).read())
+            if not isinstance(baseline,dict):raise ValueError
+            baseline=normalize(baseline)
+        except FileNotFoundError:baseline=None
+        except (OSError,ValueError,RecursionError):raise SystemExit('Earlier snapshot could not be read; it was left unchanged: '+args.since_last)
     elif args.demo:
         from demo_data import earlier
         baseline=earlier(time.time())
@@ -737,7 +776,7 @@ def main():
         if error:raise SystemExit('Event store unavailable; nothing was written.')
         if args.export_report:
             from report_export import markdown
-            write_private(args.export_report,markdown(data,frozen or time.time(),demo=args.demo,case_id=args.case,baseline=baseline if args.compare else None))
+            write_private(args.export_report,markdown(data,frozen or time.time(),demo=args.demo,case_id=args.case,baseline=baseline if args.compare or args.since_last else None))
         if args.save_snapshot:write_private(args.save_snapshot,json.dumps(data,default=str))
         if args.export_entities:
             from entities_view import csv_text
@@ -745,12 +784,14 @@ def main():
         return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
         detail=mode!='both' and not args.view
-        if args.compare:
+        if args.compare or args.since_last:
             from compare_view import lines as change_lines
             if error:raise SystemExit('Event store unavailable; nothing to compare.')
             if args.json:
                 from compare_view import changes
-                print(json.dumps([change_record(row,time.time())[1] for row in changes(baseline,data)],indent=1));return
+                print(json.dumps([change_record(row,time.time())[1] for row in changes(baseline or {},data)],indent=1))
+                if args.since_last:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
+                return
             output=logo(width)+source_heading(width,'CHANGES')+change_lines(baseline,data,width)
         elif args.timeline:
             from timeline_view import lines as timeline_lines
@@ -759,11 +800,12 @@ def main():
         colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
         depth=color_depth()
         print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
+        if args.since_last and not error:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
         return
     import termios,tty
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
     theme=args.theme;depth=color_depth();query='';severity=None;overlay=False;prompt=None;history=collections.deque(maxlen=240)
-    drawn=None;lines=None;modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
+    drawn=None;lines=None;pending=collections.deque();modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
     pins=set();detail=None;pickers=('events','cases','entities')
     rotate=max(3,args.rotate) if args.rotate else 0;next_rotate=time.monotonic()+rotate
     latest=lambda:next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
@@ -782,16 +824,19 @@ def main():
             note=toast if time.monotonic()<toast_until else (f'rotate {rotate}s' if rotate else saved_note())
             # Rendering is the expensive part of the loop: skip it when no input to the frame changed this second.
             inputs=(id(data),width,height,mode,paused,error,selected,offset,query,prompt,severity,overlay,theme,cursor,sort,entity_type,tuple(sorted(pins)),id(detail),id(baseline),note,int(time.time()),len(history))
-            if inputs!=drawn:
+            # Queued filter text and queued scrolling are drawn once, when the queue is empty: neither needs a fresh frame.
+            waiting=bool(pending) and lines is not None and (prompt is not None or KEYMAP.get(pending[0]) in MOVES or re.fullmatch(rb'\x1b\[<6[45];\d+;\d+[Mm]',pending[0]) is not None)
+            if inputs!=drawn and not waiting:
                 lines=render(data,max(1,width-1),height,mode,paused,error,now=frozen if not error else None,case_id=selected,offset=offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=cursor if mode in pickers else None,sort=sort,pins=pins,detail=detail,entity_type=entity_type,note=note,baseline=baseline);drawn=inputs
-            offset=lines.offset;cursor=lines.cursor if mode in pickers else cursor;state=([parts_of(line) for line in lines],theme)
-            # Cursor home + erase each row: no appended lines, no scrollback growth.
-            if state!=previous:
-                sys.stdout.write(''.join(f'\x1b[{n+1};1H\x1b[2K'+painted(line,theme,depth,ascii_only) for n,line in enumerate(lines)))
-                sys.stdout.flush();previous=state
-            ready,_,_=select.select([sys.stdin],[],[],.2)
+                offset=lines.offset;cursor=lines.cursor if mode in pickers else cursor;state=([parts_of(line) for line in lines],theme)
+                # Cursor home + erase each row: no appended lines, no scrollback growth.
+                if state!=previous:
+                    sys.stdout.write(''.join(f'\x1b[{n+1};1H\x1b[2K'+painted(line,theme,depth,ascii_only) for n,line in enumerate(lines)))
+                    sys.stdout.flush();previous=state
+            ready=bool(pending) or select.select([sys.stdin],[],[],.2)[0]
             if ready:
-                key=os.read(sys.stdin.fileno(),32);next_rotate=time.monotonic()+rotate
+                if not pending:pending.extend(split_keys(os.read(sys.stdin.fileno(),1024)))
+                key=pending.popleft() if pending else b'';next_rotate=time.monotonic()+rotate
                 click=re.fullmatch(rb'\x1b\[<(\d+);(\d+);(\d+)([Mm])',key)
                 if click:
                     # SGR mouse report: wheel scrolls, a press on the tab row switches view.
@@ -878,5 +923,8 @@ def main():
     finally:
         termios.tcsetattr(sys.stdin,termios.TCSAFLUSH,original);signal.signal(signal.SIGTERM,old_signal)
         sys.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l');sys.stdout.flush()
+        if args.since_last and data and not error:
+            try:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
+            except OSError:print('Could not write '+args.since_last,file=sys.stderr)
 
 if __name__=='__main__':main()

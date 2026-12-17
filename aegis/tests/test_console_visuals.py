@@ -408,4 +408,37 @@ class ConsoleVisuals(unittest.TestCase):
             text=subprocess.run([sys.executable,script,'--data-file',str(bare),'--snapshot','--width','124','--height','40'],capture_output=True,text=True).stdout
             self.assertIn('CHECK AGENT',text);self.assertNotIn('saved snapshot',text)
 
+    def test_footer_shows_view_keys_and_always_keeps_help_and_quit(self):
+        for mode in MODES:
+            for width in (160,124,100,80,60,46,34):
+                keys=console.footer_keys(width,mode)
+                self.assertEqual(keys[-2:],[('?','help'),('q','quit')],(mode,width))
+                row=str(console.footer(width,mode=mode)[1]);self.assertEqual(tui.cells(row),width)
+                self.assertIn(' q  quit',row,(mode,width))
+        self.assertIn(('x','pin'),console.footer_keys(124,'cases'));self.assertNotIn(('x','pin'),console.footer_keys(124,'events'))
+        self.assertIn(('Esc','close'),console.footer_keys(124,'overlay'))
+        self.assertIn('Esc','\n'.join(console.render(self.data,124,40,'cases',now=NOW,overlay='timeline')[-1:]))
+        self.assertLess(len(console.footer_keys(124,'cases','a long note in the footer corner')),len(console.footer_keys(200,'cases')))
+
+    def test_since_last_compares_with_the_previous_run_and_then_replaces_the_file(self):
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            kept=pathlib.Path(folder)/'last.json'
+            run=lambda *extra:subprocess.run([sys.executable,script,'--demo','--since-last',str(kept),'--snapshot','--width','110']+list(extra),capture_output=True,text=True)
+            first=run();self.assertEqual(first.returncode,0);self.assertIn('No earlier snapshot',first.stdout);self.assertNotIn('NEW CASE',first.stdout)
+            self.assertEqual(kept.stat().st_mode&0o777,0o600);self.assertEqual(len(json.loads(kept.read_text())['cases']),6)
+            kept.write_text(json.dumps(demo_data.earlier(NOW)))
+            second=run();self.assertIn('NEW CASE',second.stdout);self.assertEqual(len(json.loads(kept.read_text())['cases']),6)
+            self.assertIn('No recorded differences',run().stdout)
+            kept.write_text(json.dumps(demo_data.earlier(NOW)));self.assertIn('new_case',{row['change'] for row in json.loads(run('--json').stdout)})
+            kept.write_text('{broken');damaged=run()
+            self.assertNotEqual(damaged.returncode,0);self.assertIn('left unchanged',damaged.stderr);self.assertEqual(kept.read_text(),'{broken')
+
+    def test_one_read_is_split_into_single_keys(self):
+        self.assertEqual(console.split_keys(b'jj\x1b[A\x1b[5~q'),[b'j',b'j',b'\x1b[A',b'\x1b[5~',b'q'])
+        self.assertEqual(console.split_keys(b'\x1b[<65;10;10M\x1b[<0;3;4m\x1bOA\x1b'),[b'\x1b[<65;10;10M',b'\x1b[<0;3;4m',b'\x1bOA',b'\x1b'])
+        self.assertEqual(console.split_keys('aż€😀\r'.encode()),['a'.encode(),'ż'.encode(),'€'.encode(),'😀'.encode(),b'\r'])
+        self.assertEqual(console.split_keys(b''),[]);self.assertEqual(console.split_keys(b'\x1b['),[b'\x1b['])
+        for key in console.split_keys(b'\x1b[B\x1bOB\t\x1b[Z'):self.assertIn(key,console.KEYMAP)
+
 if __name__=='__main__':unittest.main()

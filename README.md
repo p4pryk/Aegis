@@ -144,6 +144,7 @@ The text filter also matches the addresses, accounts, paths and applications nam
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
 | `--rotate SECONDS` | Switch to the next view every `SECONDS`. |
 | `--compare FILE` | With `--snapshot`, print what changed since a snapshot saved with `--save-snapshot`; in the live console, use that snapshot as the baseline for `c`. |
+| `--since-last FILE` | Use the snapshot kept in `FILE` by the previous run as the baseline for `c` (or, with `--snapshot`, print the changes), then replace `FILE` with the current snapshot when the run ends. The first run has nothing to compare and only creates the file (mode `0600`); an unreadable file is reported and left unchanged. |
 | `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
 | `--find TEXT` | Print the loaded cases, entities, events and response receipts that mention `TEXT`. Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
 | `--follow` | No interface: print one line per recorded change (new case, assessment change, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` the first comparison is against that snapshot. |
@@ -589,6 +590,14 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-17 — Context footer and changes since the last run
+
+- The footer now lists the keys that act on the current view first (for example `x pin` and `y copy` in Cases, `n/p case` in the chain, `Esc close` in a panel) and drops general hints when the terminal is narrow; `?` and `q` are always shown.
+- Add `--since-last FILE`: compare against the snapshot kept from the previous run and replace it when the run ends, for "what was recorded since I last looked".
+- Changes: without an earlier snapshot the panel now says so instead of listing every loaded case as new.
+- Fix dropped input: several keys arriving in one read (fast typing, a paste into the filter, a mouse-wheel burst) were treated as one unknown key and ignored. Input is now split into single keys, and a queued run of scroll keys is drawn once rather than once per key. Found by driving the live console with randomized keys, mouse reports and terminal resizes in a pseudo-terminal.
+- Validated offline only: **460 unit tests** pass. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-16 — Robust snapshot files, mouse selection and lighter redraws
 
