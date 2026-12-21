@@ -87,3 +87,19 @@ class Doctor(unittest.TestCase):
         self.assertEqual(by_name['Case enrollment']['status'],'WARN')
         self.assertEqual(by_name['Collector']['status'],'WARN')
         self.assertIn('Kernel audit: GAP',by_name['Collector']['detail'])
+
+    def test_journal_gaps_parse_errors_and_review_queue_checks(self):
+        self.put('sensor_health',{'time':self.now,'sources':[{'name':'Kernel audit','status':'LIVE'},{'name':'SSH journal','status':'LIVE'}],
+                                  'journal':{'dropped_events':2},'journal_context':{'cursor_gap_at':self.now-5}})
+        self.put('audit_parse_error',{'time':self.now,'error':'SECRET_ERR','count':1})
+        with sqlite3.connect(self.db) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, status TEXT)')
+            db.execute("INSERT INTO cases VALUES ('c1','review_required'),('c2','observing')")
+        result=self.run_doctor();self.assertFalse(result['healthy'])
+        encoded=json.dumps(result);self.assertNotIn('SECRET_ERR',encoded)
+        by_name={c['name']:c for c in result['checks']}
+        self.assertIn('SSH journal: GAP',by_name['Collector']['detail'])
+        self.assertIn('Journal context: GAP',by_name['Collector']['detail'])
+        self.assertEqual(by_name['Parse errors']['status'],'WARN')
+        self.assertEqual(by_name['Review queue']['status'],'WARN')
+        self.assertIn('1 case(s)',by_name['Review queue']['detail'])

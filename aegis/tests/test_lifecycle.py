@@ -60,3 +60,26 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(any(call.args[:2]==('/usr/sbin/sshd','-t') for call in run.call_args_list))
         with patch.object(lifecycle,'run',return_value=subprocess.CompletedProcess([],1,stdout='',stderr='')),patch.object(lifecycle.shutil,'which',return_value='/sbin/augenrules'):
             with self.assertRaisesRegex(RuntimeError,'augenrules'):lifecycle.reload_host(False,True)
+
+    def test_list_verify_private_manifest_and_symlink_root_refusal(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=pathlib.Path(root);managed=root/'managed';managed.mkdir();(managed/'code.py').write_text('v1')
+            backups=root/'backups'
+            with patch.object(lifecycle,'ROOT',backups),patch.object(lifecycle,'managed',return_value=[managed]),patch.object(lifecycle,'UNITS',()),patch.object(lifecycle,'run',return_value=subprocess.CompletedProcess([],0,stdout='disabled',stderr='')):
+                self.assertEqual(lifecycle.list_backups(),[])
+                first=lifecycle.backup(root)
+                self.assertEqual((first/'manifest.json').stat().st_mode&0o777,0o600)
+                unsealed=lifecycle.verify(first)
+                self.assertFalse(unsealed['sealed']);self.assertFalse(unsealed['intact'])
+                (managed/'code.py').write_text('v2');lifecycle.seal(first)
+                self.assertEqual((first/'manifest.json').stat().st_mode&0o777,0o600)
+                listed=lifecycle.list_backups()
+                self.assertEqual(len(listed),1);self.assertTrue(listed[0]['sealed']);self.assertTrue(listed[0]['valid'])
+                clean=lifecycle.verify()
+                self.assertTrue(clean['intact']);self.assertEqual(clean['changed'],[]);self.assertEqual(clean['errors'],[])
+                (managed/'code.py').write_text('drifted')
+                drifted=lifecycle.verify()
+                self.assertFalse(drifted['intact']);self.assertEqual(drifted['changed'],[str(managed)])
+            link=root/'symlink-root';link.symlink_to(backups)
+            with patch.object(lifecycle,'ROOT',link):
+                with self.assertRaisesRegex(ValueError,'symlink'):lifecycle.list_backups()

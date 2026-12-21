@@ -183,6 +183,7 @@ def sqlite_error_note(error):
 class Store:
     def __init__(self,c):
         self.path=pathlib.Path(c['data_dir'])/'incidents.db'
+        if self.path.is_symlink():raise ValueError('Refusing symlink database')
         self.db=sqlite3.connect(self.path, timeout=10, factory=AtomicConnection)
         self.db.execute('PRAGMA journal_mode=DELETE')
         self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
@@ -856,10 +857,29 @@ class CorrelatedEngine:
         if now-self.last_cleanup>30:
             self.last_cleanup=now;self.db.execute('DELETE FROM correlation_events WHERE event_time<?',(now-600,));self.db.execute('DELETE FROM ssh_sessions WHERE event_time<?',(now-86400,));self.db.execute('DELETE FROM correlation_events WHERE rowid NOT IN (SELECT rowid FROM correlation_events ORDER BY event_time DESC LIMIT 20000)');self.db.commit()
 
+def write_json_atomic(path,payload,mode=0o640):
+    target=pathlib.Path(path)
+    if target.is_symlink():raise ValueError('Refusing symlink target: '+str(target))
+    temp=target.parent/('.'+target.name+'.'+os.urandom(6).hex()+'.tmp')
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,mode)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(),mode)
+            stream.write(json.dumps(payload));stream.flush()
+        os.replace(temp,target)
+    except BaseException:
+        try:os.unlink(temp)
+        except OSError:pass
+        raise
+
 def credential_socket(path,typ):
     try:os.unlink(path)
     except FileNotFoundError:pass
-    s=socket.socket(socket.AF_UNIX,typ);s.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1);s.bind(path);os.chmod(path,0o600);return s
+    s=socket.socket(socket.AF_UNIX,typ);s.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+    old_mask=os.umask(0o177)
+    try:s.bind(path)
+    finally:os.umask(old_mask)
+    os.chmod(path,0o600);return s
 
 def receive(s):
     data,ancillary,flags,address=s.recvmsg(65536,socket.CMSG_SPACE(struct.calcsize('3i')))
@@ -872,28 +892,33 @@ def receive(s):
 def serve_executor(c):
     from rollback import Journal
     from response import authorize_step
+    stop=shutdown_flag()
     journal=Journal(c)
     for receipt in journal.entries():journal.publish(receipt)
-    executor=Executor(c);s=credential_socket(c['executor_socket'],socket.SOCK_SEQPACKET);s.listen(8)
-    while True:
-        client,_=s.accept()
-        with client:
-            client.settimeout(3)
-            try:
-                executor.c=load_config(c.get('_config_path','/etc/defense-agent/config.json'))
-                journal.config=executor.c
-                require_enforce(executor.c)
-                context=json.loads(receive(client))
-                request=authorize_step(executor.c,context,revalidate=False)
-                result=journal.recover(context,request)
-                if result is None:
-                    request=authorize_step(executor.c,context)
-                    if request['action']=='block_ip':executor.firewall_init()
-                    result=journal.record(executor,request,context=context)
-                reply={'ok':True,'result':result}
-            except Exception as e:reply={'ok':False,'error':str(e)[:500]}
-            try:client.send(json.dumps(reply).encode())
-            except OSError:pass  # The caller may restart after the action already completed.
+    executor=Executor(c);s=credential_socket(c['executor_socket'],socket.SOCK_SEQPACKET);s.listen(8);s.settimeout(1.0)
+    try:
+        while not stop.is_set():
+            try:client,_=s.accept()
+            except socket.timeout:continue
+            with client:
+                client.settimeout(3)
+                try:
+                    executor.c=load_config(c.get('_config_path','/etc/defense-agent/config.json'))
+                    journal.config=executor.c
+                    require_enforce(executor.c)
+                    context=json.loads(receive(client))
+                    request=authorize_step(executor.c,context,revalidate=False)
+                    result=journal.recover(context,request)
+                    if result is None:
+                        request=authorize_step(executor.c,context)
+                        if request['action']=='block_ip':executor.firewall_init()
+                        result=journal.record(executor,request,context=context)
+                    reply={'ok':True,'result':result}
+                except Exception as e:reply={'ok':False,'error':str(e)[:500]}
+                try:client.send(json.dumps(reply).encode())
+                except OSError:pass  # The caller may restart after the action already completed.
+    finally:
+        s.close()
 
 def request_executor(c,request):
     with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
@@ -1004,7 +1029,7 @@ def serve_core(c):
                     'enabled':c.get('system_logs_enabled',True),'journal_counts':getattr(engine,'system_log_counts',{})}
                 health['coverage_check']=coverage_probe.poll(health,last_health)
                 store.state('sensor_health',health)
-                pathlib.Path(c['data_dir'],'health.json').write_text(json.dumps(health))
+                write_json_atomic(pathlib.Path(c['data_dir'],'health.json'),health,mode=0o640)
             if consumed==0:time.sleep(.02)
     finally:
         try:
@@ -1015,7 +1040,9 @@ def serve_core(c):
             finally:store.db.close()
 
 def load_config(path='/etc/defense-agent/config.json'):
-    c=DEFAULTS.copy();c.update(json.loads(pathlib.Path(path).read_text()))
+    loaded=json.loads(pathlib.Path(path).read_text())
+    if not isinstance(loaded,dict):raise ValueError('Configuration must be an object')
+    c=DEFAULTS.copy();c.update(loaded)
     from policy import validate
     c['_config_path']=str(path)
     return validate(c)

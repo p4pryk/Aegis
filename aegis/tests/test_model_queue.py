@@ -153,3 +153,18 @@ class Queue(unittest.TestCase):
         w.write(self.root/'correlation-worker-state.json',state)
         self.model.side_effect=TimeoutError();w.cycle(self.cfg)
         self.assertEqual(json.loads((self.root/'routine-v1.json').read_text())['status'],'failed')
+
+    def test_retry_delay_is_capped_and_corrupt_or_symlink_state_fails_closed(self):
+        huge=urllib.error.HTTPError('https://example.invalid',429,'throttle',{'Retry-After':'999999999'},None)
+        self.assertEqual(w.retry_delay(huge),w.MAX_RETRY_DELAY_SECONDS)
+        far_date=urllib.error.HTTPError('https://example.invalid',429,'throttle',{'Retry-After':'Wed, 21 Oct 2099 07:28:00 GMT'},None)
+        self.assertEqual(w.retry_delay(far_date),w.MAX_RETRY_DELAY_SECONDS)
+        statepath=self.root/'correlation-worker-state.json'
+        w.write(statepath,{'hour':2,'calls':-1,'attempts':{}})
+        with self.assertRaises(ValueError):w.load_worker_state(statepath,self.now)
+        w.write(statepath,{'hour':2,'calls':1,'attempts':{}})
+        statepath.chmod(0o644)
+        with self.assertRaises(ValueError):w.load_worker_state(statepath,self.now)
+        target=self.root/'real.json';target.write_text('{}');target.chmod(0o600)
+        statepath.unlink();statepath.symlink_to(target)
+        with self.assertRaises(OSError):w.load_worker_state(statepath,self.now)

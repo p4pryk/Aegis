@@ -381,6 +381,38 @@ class Operations(unittest.TestCase):
         cli_text=subprocess.check_output([sys.executable,str(pathlib.Path(maintenance.__file__)),'--database',str(self.store.path),'--list-reviews'],text=True)
         self.assertIn(c1+' v3 [REVIEW_REQUIRED]',cli_text);self.assertIn('[PENDING RESPONSE]',cli_text)
 
+    def test_audit_spool_and_store_symlink_and_atomic_write_hardening(self):
+        root=pathlib.Path(self.tmp.name)/'spool-hardening';root.mkdir()
+        spool_dir=root/'spool';spool_dir.mkdir()
+        target=root/'outside.db';target.write_text('untouched')
+        (spool_dir/'inbox.db').symlink_to(target)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            audit_spool.Spool({'audit_spool_dir':str(spool_dir),'runtime_dir':str(root)})
+        (spool_dir/'inbox.db').unlink()
+        spool=audit_spool.Spool({'audit_spool_dir':str(spool_dir),'runtime_dir':str(root)})
+        try:
+            spool.append('type=ADD_USER msg=audit(1:1): pid=1','boot1')
+            spool.db.execute("UPDATE meta SET value=0 WHERE key IN ('bytes','rows')");spool.db.commit()
+            spool.acknowledge(999)
+            meta=dict(spool.db.execute("SELECT key,value FROM meta WHERE key IN ('bytes','rows')"))
+            self.assertEqual(meta,{'bytes':0,'rows':0})
+        finally:spool.db.close()
+        marker=spool_dir/'producer.json'
+        audit_spool.write_producer_marker(marker,{'boot_id':'b1'})
+        self.assertEqual(marker.stat().st_mode&0o777,0o600)
+        marker.unlink();marker.symlink_to(target)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            audit_spool.write_producer_marker(marker,{'boot_id':'b2'})
+        db_dir=root/'store-dir';db_dir.mkdir();(db_dir/'incidents.db').symlink_to(target)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            agent.Store(dict(self.c,data_dir=str(db_dir)))
+        health_path=root/'health.json'
+        agent.write_json_atomic(health_path,{'ok':True},mode=0o640)
+        self.assertEqual(health_path.stat().st_mode&0o777,0o640)
+        health_path.unlink();health_path.symlink_to(target)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            agent.write_json_atomic(health_path,{'ok':False})
+
 
 class AsyncEnrollment(unittest.TestCase):
     setUp=fixtures.Correlation.setUp

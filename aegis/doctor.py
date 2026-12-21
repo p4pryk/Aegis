@@ -41,7 +41,11 @@ def diagnose(config_path,model_path,database_path,now=None):
         uri=pathlib.Path(database_path).resolve().as_uri()+'?mode=ro'
         with sqlite3.connect(uri,uri=True,timeout=2) as db:
             db.execute('PRAGMA query_only=ON')
-            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload')")}
+            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload','audit_parse_error','journal_parse_error')")}
+            try:
+                review_count=db.execute("SELECT count(*) FROM cases WHERE status IN ('analysis_error','defense_error','review_required')").fetchone()[0]
+            except sqlite3.OperationalError:
+                review_count=0
         now=time.time() if now is None else now
         heartbeat=states.get('heartbeat',{});stamp=heartbeat.get('time',0)
         if type(stamp) not in (int,float) or not 0<=now-stamp<15:
@@ -64,6 +68,11 @@ def diagnose(config_path,model_path,database_path,now=None):
                 spool=health.get('audit_spool',{})
                 if isinstance(spool,dict) and (spool.get('dropped',0) or monitoring.audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending')):
                     if 'Kernel audit: GAP' not in unhealthy:unhealthy.append('Kernel audit: GAP')
+                for jkey,label in (('journal','SSH journal'),('journal_context','Journal context')):
+                    jstate=health.get(jkey,{})
+                    if isinstance(jstate,dict) and (jstate.get('dropped_events',0) or jstate.get('cursor_gap_at')):
+                        marker=label+': GAP'
+                        if marker not in unhealthy:unhealthy.append(marker)
                 if unhealthy:add('Collector','WARN','Review source health: '+', '.join(unhealthy)+'.')
                 else:add('Collector','OK','Enabled collectors report LIVE or QUIET. QUIET does not prove logs are emitted.')
         model=states.get('model_health',{});model_stamp=model.get('time',0);status=model.get('status')
@@ -83,6 +92,11 @@ def diagnose(config_path,model_path,database_path,now=None):
             else:add('Storage','UNKNOWN','Storage health state invalid.')
         if states.get('correlation_overload'):
             add('Case enrollment','WARN','Historical case enrollment refusal recorded; inspect queue and retention.')
+        parse_sources=[label for key,label in (('audit_parse_error','audit'),('journal_parse_error','journal')) if isinstance(states.get(key),dict) and states.get(key)]
+        if parse_sources:
+            add('Parse errors','WARN','Collector parse errors recorded ('+', '.join(parse_sources)+'); inspect collector health.')
+        if isinstance(review_count,int) and review_count>0:
+            add('Review queue','WARN',f'{review_count} case(s) require manual review.')
     except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
         add('Collector','UNKNOWN','Incident database or source status unavailable.')
         add('Model worker','UNKNOWN','Current worker state unavailable.')

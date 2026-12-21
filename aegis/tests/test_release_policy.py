@@ -60,3 +60,28 @@ class Modes(unittest.TestCase):
     def test_review_surfaces_suspicion_without_authorized_actions(self):
         self.c['response_mode']='review';self.account();row=self.awaiting()
         self.apply(row,self.proposal(row));self.assertEqual(self.status(row),'review_required');self.assertFalse(self.actions)
+
+    def test_policy_rejects_non_string_ips_invalid_dedicated_ips_and_out_of_range_timeouts(self):
+        valid={'protected_ips':['198.51.100.0/24','2001:db8::/32'],'ssh_dedicated_source_ips':['198.51.100.9'],
+               'app_dedicated_source_ips':['203.0.113.5'],'ssh_account_creator_allowlist':['operator'],
+               'block_seconds':600,'analysis_timeout_seconds':90,'system_logs_enabled':True}
+        self.assertEqual(policy.validate(valid),valid)
+        invalid_configs=(
+            [],
+            {'protected_ips':[True]},
+            {'protected_ips':[12345]},
+            {'protected_ips':['198.51.100.1']*257},
+            {'ssh_dedicated_source_ips':['198.51.100.0/24']},
+            {'ssh_dedicated_source_ips':[True]},
+            {'app_dedicated_source_ips':['not-an-ip']},
+            {'ssh_account_creator_allowlist':['bad;user']},
+            {'block_seconds':0},
+            {'block_seconds':3601},
+            {'block_seconds':True},
+            {'analysis_timeout_seconds':4},
+            {'analysis_timeout_seconds':3601},
+            {'system_logs_enabled':'yes'},
+        )
+        for bad in invalid_configs:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                policy.validate(bad)

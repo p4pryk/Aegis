@@ -72,7 +72,23 @@ def fingerprint(path,include_directories=True):
             digest.update(str((info.st_mode,info.st_uid,info.st_gid)).encode());digest.update(item.read_bytes())
     return digest.hexdigest()
 
+def write_manifest(directory,manifest):
+    target=directory/'manifest.json'
+    if target.is_symlink():raise ValueError('Refusing symlink manifest')
+    temp=directory/('.manifest.'+os.urandom(6).hex()+'.tmp')
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            os.fchmod(out.fileno(),0o600)
+            out.write(json.dumps(manifest));out.flush();os.fsync(out.fileno())
+        os.replace(temp,target)
+    except BaseException:
+        try:os.unlink(temp)
+        except OSError:pass
+        raise
+
 def backup(source):
+    if ROOT.is_symlink():raise ValueError('Refusing symlink release backup root')
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     directory=ROOT/(str(time.time_ns()));directory.mkdir(mode=0o700)
     manifest={'fingerprint_version':2,'files':[],'services':{}}
@@ -88,10 +104,11 @@ def backup(source):
         manifest['files'].append(entry)
     for unit in UNITS:
         manifest['services'][unit]={'active':run('systemctl','is-active',unit).returncode==0,'enabled':run('systemctl','is-enabled',unit).stdout.strip()=='enabled'}
-    (directory/'manifest.json').write_text(json.dumps(manifest))
+    write_manifest(directory,manifest)
     return directory
 
 def load(directory):
+    if ROOT.is_symlink():raise ValueError('Refusing symlink release backup root')
     directory=directory.resolve()
     if directory.parent!=ROOT.resolve() or not directory.name.isdigit():raise ValueError('Unknown release backup')
     return json.loads((directory/'manifest.json').read_text())
@@ -104,7 +121,40 @@ def fingerprint_options(manifest):
 def seal(directory):
     manifest=load(directory)
     manifest['installed']={e['path']:fingerprint(pathlib.Path(e['path']),**fingerprint_options(manifest)) for e in manifest['files']}
-    (directory/'manifest.json').write_text(json.dumps(manifest))
+    write_manifest(directory,manifest)
+
+def list_backups():
+    if ROOT.is_symlink():raise ValueError('Refusing symlink release backup root')
+    if not ROOT.exists():return []
+    rows=[]
+    for item in sorted((p for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink() and p.name.isdigit()),key=lambda p:int(p.name),reverse=True):
+        try:manifest=load(item)
+        except (OSError,ValueError):
+            rows.append({'id':item.name,'path':str(item),'sealed':False,'valid':False})
+            continue
+        rows.append({'id':item.name,'path':str(item),'sealed':'installed' in manifest,'valid':True,
+                     'files':len(manifest.get('files',[])),'fingerprint_version':manifest.get('fingerprint_version',1)})
+    return rows
+
+def verify(directory=None):
+    """Read-only integrity check comparing managed files against a sealed release manifest."""
+    if directory is None:
+        sealed=[row for row in list_backups() if row.get('sealed')]
+        if not sealed:raise ValueError('No sealed release backup found')
+        directory=pathlib.Path(sealed[0]['path'])
+    manifest=load(directory)
+    installed=manifest.get('installed')
+    if not isinstance(installed,dict):
+        return {'backup':str(directory),'sealed':False,'intact':False,'checked':0,'changed':[],'errors':['Release backup is not sealed']}
+    options=fingerprint_options(manifest)
+    changed=[];errors=[]
+    for path_text,expected in sorted(installed.items()):
+        try:
+            current=fingerprint(pathlib.Path(path_text),**options)
+            if current!=expected:changed.append(path_text)
+        except (OSError,ValueError) as exc:
+            errors.append(path_text+': '+str(exc))
+    return {'backup':str(directory),'sealed':True,'intact':not changed and not errors,'checked':len(installed),'changed':changed,'errors':errors}
 
 def restore(directory,failed=False):
     manifest=load(directory)
@@ -158,11 +208,16 @@ def uninstall(directory):
     print('Agent removed. Configuration, incidents and rollback receipts retained. Loaded audit rules may remain until reboot; host firewall blocks retain their original expiry.')
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('operation',choices=('check','backup','seal','rollback','recover','uninstall'));parser.add_argument('path',nargs='?');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('operation',choices=('check','backup','seal','list','verify','rollback','recover','uninstall'));parser.add_argument('path',nargs='?');args=parser.parse_args()
     if os.geteuid()!=0:raise SystemExit('Run as root')
     if args.operation=='check':preflight();print('PREFLIGHT PASSED')
     elif args.operation=='backup':print(backup(pathlib.Path(args.path)))
     elif args.operation=='seal':seal(pathlib.Path(args.path))
+    elif args.operation=='list':print(json.dumps(list_backups(),indent=2))
+    elif args.operation=='verify':
+        report=verify(pathlib.Path(args.path) if args.path else None)
+        print(json.dumps(report,indent=2))
+        if not report['intact']:raise SystemExit(1)
     elif args.operation=='uninstall':uninstall(pathlib.Path(args.path))
     else:restore(pathlib.Path(args.path),failed=args.operation=='recover');print('Release restored; incident data preserved. Review loaded audit rules before reboot.')
 

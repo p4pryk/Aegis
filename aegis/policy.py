@@ -7,16 +7,35 @@ import re
 MODES = ('observe', 'review', 'enforce')
 
 def validate(config):
+    if not isinstance(config, dict):
+        raise ValueError('Configuration must be an object')
     if config.get('response_mode', 'observe') not in MODES:
         raise ValueError('response_mode must be observe, review or enforce')
-    for key in ('response_users', 'protected_users', 'protected_groups', 'ssh_response_users'):
+    for key in ('response_users', 'protected_users', 'protected_groups', 'ssh_response_users', 'ssh_account_creator_allowlist'):
         values = config.get(key, [])
         if not isinstance(values, list) or len(values) > 256 or any(not isinstance(v, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.@-]{0,63}', v) for v in values):
             raise ValueError('Invalid '+key)
-    for key in ('lab_response_enabled','trust_account_creators','auto_access_logs','service_warnings_enabled'):
+    for key in ('lab_response_enabled','ssh_lab_users_enabled','trust_account_creators','auto_access_logs','service_warnings_enabled','system_logs_enabled','application_enabled','persistence_enabled'):
         if key in config and type(config[key]) is not bool:raise ValueError(key+' must be boolean')
-    if not isinstance(config.get('protected_ips',[]),list):raise ValueError('protected_ips must be a list')
-    for address in config.get('protected_ips',[]):ipaddress.ip_network(address,strict=False)
+    protected_ips = config.get('protected_ips', [])
+    if not isinstance(protected_ips, list) or len(protected_ips) > 256:
+        raise ValueError('protected_ips must be a list of at most 256 networks')
+    for address in protected_ips:
+        if not isinstance(address, str) or not address.strip():
+            raise ValueError('Invalid protected_ips entry')
+        ipaddress.ip_network(address, strict=False)
+    for key in ('ssh_dedicated_source_ips', 'app_dedicated_source_ips'):
+        values = config.get(key, [])
+        if not isinstance(values, list) or len(values) > 256:
+            raise ValueError(key+' must be a list of at most 256 IP addresses')
+        for address in values:
+            if not isinstance(address, str) or not address.strip():
+                raise ValueError('Invalid '+key+' entry')
+            ipaddress.ip_address(address)
+    if 'block_seconds' in config and (type(config['block_seconds']) is not int or not 1 <= config['block_seconds'] <= 3600):
+        raise ValueError('block_seconds must be 1–3600')
+    if 'analysis_timeout_seconds' in config and (type(config['analysis_timeout_seconds']) is not int or not 5 <= config['analysis_timeout_seconds'] <= 3600):
+        raise ValueError('analysis_timeout_seconds must be 5–3600')
     if type(config.get('incident_context_seconds',3600)) is not int or not 120<=config.get('incident_context_seconds',3600)<=3600:
         raise ValueError('incident_context_seconds must be 120–3600')
     mapping=config.get('web_context_units',{})

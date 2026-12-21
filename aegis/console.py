@@ -775,6 +775,17 @@ def split_keys(data):
         else:keys.append(data[i:i+1]);i+=1
     return keys
 
+def read_json_file(path,limit=16*1024*1024):
+    import stat
+    fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK)
+    with os.fdopen(fd,'r',encoding='utf-8') as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size>limit:
+            raise ValueError('Refusing non-regular or oversized snapshot file')
+        raw=stream.read(limit+1)
+    if len(raw.encode('utf-8'))>limit:raise ValueError('Snapshot file exceeds size bound')
+    return json.loads(raw)
+
 def write_private(path,text,quiet=False):
     """Write an export or state file owner-only (0600), atomically and without following symlinks."""
     import stat
@@ -816,6 +827,7 @@ def main():
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
     parser.add_argument('--export-cases',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as CSV and exit')
+    parser.add_argument('--export-bundle',metavar='DIR',help='Write a private offline incident handoff bundle (JSON, Markdown, CSVs, HTML and SHA-256 manifest) into new directory DIR and exit')
     parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, responses, review, queue, --snapshot and CSV/HTML exports')
     parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot and CSV/HTML exports')
     parser.add_argument('--sort',choices=SORTS,default='recent',help='Sort order for Cases and --export-cases (recent, severity, evidence)')
@@ -839,7 +851,7 @@ def main():
         if args.data_file:
             # A saved file can be damaged or hand-edited; keep only what has the expected shape.
             from snapshot_schema import normalize
-            try:loaded=json.loads(open(args.data_file).read())
+            try:loaded=read_json_file(args.data_file)
             except RecursionError:raise ValueError('snapshot is nested too deeply')
             if not isinstance(loaded,dict):raise ValueError('snapshot is not an object')
             return normalize(loaded)
@@ -858,7 +870,7 @@ def main():
     if args.compare:
         try:
             from snapshot_schema import normalize
-            baseline=json.loads(open(args.compare).read())
+            baseline=read_json_file(args.compare)
             if not isinstance(baseline,dict):raise ValueError
             baseline=normalize(baseline)
         except (OSError,ValueError,RecursionError):raise SystemExit('Comparison snapshot could not be read: '+args.compare)
@@ -866,7 +878,7 @@ def main():
         # The first run has no earlier file; a damaged one is reported instead of being silently replaced.
         from snapshot_schema import normalize
         try:
-            baseline=json.loads(open(args.since_last).read())
+            baseline=read_json_file(args.since_last)
             if not isinstance(baseline,dict):raise ValueError
             baseline=normalize(baseline)
         except FileNotFoundError:baseline=None
@@ -931,18 +943,30 @@ def main():
     ascii_only=args.ascii or 'utf' not in (getattr(sys.stdout,'encoding','') or '').lower()
     mode='queue' if args.queue else 'review' if args.review else 'responses' if args.responses else 'sources' if args.sources else 'insights' if args.insights else 'entities' if args.entities else 'chain' if args.case else 'both'
     if args.view:mode='both' if args.view=='overview' else args.view
-    if args.export_html:
+    def build_html(now_value):
         from html_export import document
-        now=frozen or time.time();frames=[]
+        frames=[]
         for key,label in VIEWS:
             selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
-            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,cursor=0 if key in ('cases','entities') else None)))
-        if baseline is not None:frames.append(('changes','Changes',render(data,width,height,'both',error=error,now=now,overlay='changes',baseline=baseline)))
-        frames.append(('timeline','Timeline',render(data,width,height,'both',error=error,now=now,overlay='timeline')))
+            frames.append((key,label,render(data,width,height,key,error=error,now=now_value,case_id=selected if key=='chain' else None,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,cursor=0 if key in ('cases','entities') else None)))
+        if baseline is not None:frames.append(('changes','Changes',render(data,width,height,'both',error=error,now=now_value,overlay='changes',baseline=baseline)))
+        frames.append(('timeline','Timeline',render(data,width,height,'both',error=error,now=now_value,overlay='timeline')))
         flagged=[e for e in ordered_events(data) if event_display(e)['level']!='neutral']
         noted=next((e for e in flagged if any(str(e.get('subject','')).lower() in case_text(c).lower() for c in data.get('cases',[]))),next(iter(flagged),None))
-        if noted:frames.append(('event','Event',render(data,width,height,'events',error=error,now=now,overlay='event',detail=noted)))
-        write_private(args.export_html,document(frames,args.theme,demo=args.demo,now=now));return
+        if noted:frames.append(('event','Event',render(data,width,height,'events',error=error,now=now_value,overlay='event',detail=noted)))
+        return document(frames,args.theme,demo=args.demo,now=now_value)
+    if args.export_html:
+        write_private(args.export_html,build_html(frozen or time.time()));return
+    if args.export_bundle:
+        if error:raise SystemExit('Event store unavailable; nothing was written.')
+        from report_export import write_bundle
+        now_bundle=frozen or time.time()
+        try:
+            manifest=write_bundle(args.export_bundle,data,now_bundle,build_html(now_bundle),demo=args.demo,case_id=args.case,baseline=baseline if args.compare or args.since_last else None,query=query_filter,severity=args.severity,sort=args.sort,entity_type=args.entity_type)
+        except OSError as exc:raise SystemExit(str(exc))
+        print(f"Wrote bundle {args.export_bundle} ({len(manifest['files'])+1} files, manifest.json)")
+        if args.since_last:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
+        return
     if args.export_report or args.save_snapshot or args.export_entities or args.export_cases:
         if error:raise SystemExit('Event store unavailable; nothing was written.')
         if args.export_report:

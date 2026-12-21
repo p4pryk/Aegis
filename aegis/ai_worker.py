@@ -37,10 +37,37 @@ def model_messages(row,evidence,catalog):
             {'role':'developer','content':'Root-generated case controls (JSON data):\n'+safe_json(controls)},
             {'role':'user','content':'<logs>\n'+safe_json(logs)+'\n</logs>'}]
 
+MAX_MODEL_RESPONSE_BYTES=262144
+MAX_RETRY_DELAY_SECONDS=3600
+
+
+def read_bounded_json(stream,limit):
+    raw=stream.read(limit+1)
+    if isinstance(raw,str):raw=raw.encode()
+    if len(raw)>limit:raise ValueError('HTTP response exceeds size bound')
+    return json.loads(raw.decode('utf-8'))
+
+
+def load_worker_state(path,now):
+    try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:return {'hour':int(now//3600),'calls':0,'attempts':{}},None
+    with os.fdopen(fd,'r',encoding='utf-8') as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_size>131072 or info.st_mode&0o077:
+            raise ValueError('Unsafe model worker state file')
+        state=json.load(stream)
+    if (not isinstance(state,dict) or type(state.get('hour')) is not int or
+            type(state.get('calls')) is not int or state['calls']<0 or
+            not isinstance(state.get('attempts'),dict)):
+        raise ValueError('Invalid model worker state')
+    return state,json.dumps(state,sort_keys=True)
+
+
 def token():
     url='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fcognitiveservices.azure.com%2F'
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(urllib.request.Request(url,headers={'Metadata':'true'}),timeout=5) as r:return json.load(r)['access_token']
+    with opener.open(urllib.request.Request(url,headers={'Metadata':'true'}),timeout=5) as r:
+        return read_bounded_json(r,32768)['access_token']
 
 
 def model_endpoint(config):
@@ -121,7 +148,7 @@ def analyze(row,cfg):
         body['reasoning_effort']=cfg['reasoning_effort'];body['max_completion_tokens']=body.pop('max_tokens');body.pop('temperature',None)
     request=urllib.request.Request(endpoint+'/openai/v1/chat/completions',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+token(),'Content-Type':'application/json'})
     started=time.time()
-    with open_model(request) as r:result=json.load(r)
+    with open_model(request) as r:result=read_bounded_json(r,MAX_MODEL_RESPONSE_BYTES)
     parsed=json.loads(result['choices'][0]['message']['content'])
     fields={'summary','uncertainty','next_step','attack','confidence','evidence_ids','proposed_action_ids'}
     if not isinstance(parsed,dict) or set(parsed)!=fields:raise ValueError('Unexpected model output fields')
@@ -172,9 +199,9 @@ def retry_delay(exc):
     if getattr(exc,'code',None)!=429:return 10
     from email.utils import parsedate_to_datetime
     retry=(getattr(exc,'headers',None) or {}).get('Retry-After','10')
-    try:return max(1,int(retry))
+    try:return min(MAX_RETRY_DELAY_SECONDS,max(1,int(retry)))
     except (ValueError,TypeError,OverflowError):
-        try:return max(1,parsedate_to_datetime(retry).timestamp()-time.time())
+        try:return min(MAX_RETRY_DELAY_SECONDS,max(1,parsedate_to_datetime(retry).timestamp()-time.time()))
         except (ValueError,TypeError,OverflowError):return 10
 
 def cycle(cfg):
@@ -183,11 +210,12 @@ def cycle(cfg):
 
 def cycle_locked(cfg):
     cap,reserve,_=limits(cfg);now=time.time();statepath=OUT/'correlation-worker-state.json'
-    state=json.loads(statepath.read_text()) if statepath.exists() else {'hour':int(now//3600),'calls':0,'attempts':{}}
-    saved=json.dumps(state,sort_keys=True) if statepath.exists() else None
+    state,saved=load_worker_state(statepath,now)
     clock_ok=advance_budget_hour(state,now)
-    conn=sqlite3.connect(pathlib.Path(DB).as_uri()+'?mode=ro',uri=True,timeout=2);conn.row_factory=sqlite3.Row
-    try:rows=conn.execute("SELECT * FROM cases WHERE status='awaiting_analysis' ORDER BY CASE WHEN json_array_length(evidence_json,'$.allowed_actions')>0 THEN 0 ELSE 1 END, updated_at LIMIT 256").fetchall()
+    conn=sqlite3.connect(pathlib.Path(DB).resolve().as_uri()+'?mode=ro',uri=True,timeout=2);conn.row_factory=sqlite3.Row
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        rows=conn.execute("SELECT * FROM cases WHERE status='awaiting_analysis' ORDER BY CASE WHEN json_array_length(evidence_json,'$.allowed_actions')>0 THEN 0 ELSE 1 END, updated_at LIMIT 256").fetchall()
     finally:conn.close()
     keys={row['id']+'-v'+str(row['version']) for row in rows}
     state['attempts']={k:v for k,v in state['attempts'].items() if k in keys}
@@ -226,10 +254,16 @@ def cycle_locked(cfg):
     if json.dumps(state,sort_keys=True)!=saved:write(statepath,state,durable=True)
 
 def main():
+    import signal
     global DB
-    cfg=json.loads(pathlib.Path(CONFIG).read_text());model_endpoint(cfg);limits(cfg);DB=model_database(cfg);OUT.mkdir(exist_ok=True)
-    while True:
+    cfg=json.loads(pathlib.Path(CONFIG).read_text())
+    if not isinstance(cfg,dict):raise ValueError('Invalid model configuration')
+    model_endpoint(cfg);limits(cfg);DB=model_database(cfg);OUT.mkdir(exist_ok=True)
+    stop={'requested':False}
+    def handle_stop(signum,frame):stop['requested']=True
+    signal.signal(signal.SIGTERM,handle_stop);signal.signal(signal.SIGINT,handle_stop)
+    while not stop['requested']:
         try:cycle(cfg)
         except Exception as exc:print(json.dumps({'ai_loop_error':type(exc).__name__}),flush=True)
-        time.sleep(.5)
+        if not stop['requested']:time.sleep(.5)
 if __name__=='__main__':main()

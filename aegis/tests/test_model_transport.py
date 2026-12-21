@@ -79,5 +79,13 @@ class ModelTransport(unittest.TestCase):
                 for server in (origin,destination):server.shutdown();server.server_close()
                 for thread in threads:thread.join(timeout=5)
 
+    def test_oversized_model_response_is_rejected_before_parsing(self):
+        from unittest.mock import MagicMock
+        reply=MagicMock()
+        reply.__enter__.return_value.read.return_value=b'x'*(ai_worker.MAX_MODEL_RESPONSE_BYTES+1)
+        with patch.object(ai_worker,'token',return_value='fake'),patch.object(ai_worker,'open_model',return_value=reply):
+            with self.assertRaisesRegex(ValueError,'size bound'):
+                ai_worker.analyze(self.row(),{'endpoint':'https://example.invalid','deployment':'fixture'})
+
 
 if __name__=='__main__':unittest.main()

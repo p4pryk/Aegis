@@ -39,8 +39,10 @@ if [ ! -f /etc/defense-agent/config.json ]; then
 JSON
 fi
 python3 - "$demo" <<'PY'
-import json,pathlib,sys
-p=pathlib.Path('/etc/defense-agent/config.json');config=json.loads(p.read_text());demo=sys.argv[1]=='true'
+import json,os,pathlib,sys
+p=pathlib.Path('/etc/defense-agent/config.json')
+if p.is_symlink():raise SystemExit('Refusing symlink configuration file')
+config=json.loads(p.read_text());demo=sys.argv[1]=='true'
 for key in ('web_units','application_units','journal_units'):
     units=[u for u in config.get(key,[]) if u!='aegis-target.service']
     config[key]=list(dict.fromkeys(units+(['aegis-target.service'] if demo else [])))
@@ -52,7 +54,17 @@ config.setdefault('response_users',[])
 config.setdefault('protected_groups',['sudo','wheel','adm'])
 if demo:config['application_enabled']=True
 elif not config['application_units']:config['application_enabled']=False
-p.write_text(json.dumps(config)+'\n')
+tmp=p.parent/('.'+p.name+'.'+os.urandom(6).hex()+'.tmp')
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try:
+    with os.fdopen(fd,'w',encoding='utf-8') as out:
+        os.fchmod(out.fileno(),0o600)
+        out.write(json.dumps(config)+'\n');out.flush();os.fsync(out.fileno())
+    os.replace(tmp,p)
+except BaseException:
+    try:os.unlink(tmp)
+    except OSError:pass
+    raise
 PY
 if $demo; then
   install -m 0755 "$source_dir/vulnerable_app.py" /opt/defense-agent/
@@ -103,7 +115,7 @@ cat > /etc/audit/rules.d/aegis-observe.rules <<EOF
 -w /root/.ssh -p wa -k aegis_persistence
 EOF
 for path in /etc/ssh/sshd_config /etc/ssh/sshd_config.d /etc/pam.d /etc/security/access.conf; do
-  [ ! -e "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_identity" >> /etc/audit/rules.d/aegis-observe.rules
+  [ ! -e "$path" ] || [ -L "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_identity" >> /etc/audit/rules.d/aegis-observe.rules
 done
 for path in /etc/audit/auditd.conf /etc/audit/audit.rules /etc/audit/rules.d /etc/audit/plugins.d /etc/systemd/journald.conf /etc/systemd/journald.conf.d /etc/rsyslog.conf /etc/rsyslog.d; do
   [ ! -e "$path" ] || [ -L "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_identity" >> /etc/audit/rules.d/aegis-observe.rules
@@ -115,7 +127,7 @@ if $demo; then
   printf '%s\n' "-a always,exit -F arch=b64 -S execve,execveat -F euid=$(id -u aegis-target) -k aegis_app_exec" >> /etc/audit/rules.d/aegis-observe.rules
 fi
 for path in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron/crontabs; do
-  [ ! -d "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_persistence" >> /etc/audit/rules.d/aegis-observe.rules
+  [ ! -d "$path" ] || [ -L "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_persistence" >> /etc/audit/rules.d/aegis-observe.rules
 done
 for path in /root/.bashrc /root/.bash_profile /root/.bash_login /root/.bash_logout /root/.profile /root/.zshenv /root/.zprofile /root/.zshrc /root/.zlogin /root/.zlogout /root/.config/fish /root/.config/systemd/user; do
   [ ! -e "$path" ] || [ -L "$path" ] || printf '%s\n' "-w $path -p wa -k aegis_persistence" >> /etc/audit/rules.d/aegis-observe.rules
@@ -149,6 +161,7 @@ started=int(sys.argv[1]);deadline=time.monotonic()+30
 while time.monotonic()<deadline:
     try:
         with sqlite3.connect('file:/var/lib/defense-agent/incidents.db?mode=ro',uri=True,timeout=2) as db:
+            db.execute('PRAGMA query_only=ON')
             row=db.execute("SELECT value FROM state WHERE key='heartbeat'").fetchone()
             health=json.loads(row[0]) if row else {}
         pid=int(subprocess.check_output(['systemctl','show','--property=MainPID','--value','defense-agent'],text=True))

@@ -149,6 +149,33 @@ class ResponseRecovery(unittest.TestCase):
         history = self.store.db.execute('SELECT analysis_json FROM case_versions WHERE case_id=?', (identifier,)).fetchone()
         self.assertEqual(json.loads(history[0])['summary'], 'Original assessment')
 
+    def test_authorize_step_rejects_tampered_block_expiry_and_guards_empty_events(self):
+        row = self.interrupted()
+        # Mark steps 0 and 1 executed and step 2 (block_ip) running so authorize_step reaches block_ip checks.
+        self.store.db.execute("UPDATE response_steps SET status='executed' WHERE case_id=? AND position<2", (row[0],))
+        self.store.db.execute("UPDATE response_steps SET status='running' WHERE case_id=? AND position=2", (row[0],))
+        self.store.db.commit()
+        req = json.loads(self.store.db.execute('SELECT request_json FROM response_steps WHERE case_id=? AND position=2', (row[0],)).fetchone()[0])
+        envelope = {'case_id': row[0], 'position': 2, 'version': row[1]}
+        self.assertEqual(response.authorize_step(self.c, envelope)['action'], 'block_ip')
+        for bad_expiry in (float('nan'), time.time() - 5, time.time() + 999999):
+            tampered = dict(req, expires_at=bad_expiry)
+            self.store.db.execute('UPDATE response_steps SET request_json=? WHERE case_id=? AND position=2', (json.dumps(tampered), row[0]))
+            self.store.db.commit()
+            with self.subTest(bad_expiry=bad_expiry), self.assertRaisesRegex(ValueError, 'expiry'):
+                response.authorize_step(self.c, envelope)
+        # Empty events in evidence_json does not raise ValueError on reaction_ms calculation.
+        self.store.db.execute('UPDATE response_steps SET request_json=?,status=? WHERE case_id=? AND position=2', (json.dumps(req), 'pending', row[0]))
+        ev = json.loads(self.store.db.execute('SELECT evidence_json FROM cases WHERE id=?', (row[0],)).fetchone()[0])
+        ev['events'] = []
+        self.store.db.execute('UPDATE cases SET evidence_json=? WHERE id=?', (json.dumps(ev), row[0]))
+        self.store.db.commit()
+        self.e.execute = lambda action: {'verified': True}
+        response.advance(self.e, row[0])
+        self.assertEqual(self.status(row), 'defended')
+        res = json.loads(self.store.db.execute('SELECT result_json FROM response_steps WHERE case_id=? AND position=2', (row[0],)).fetchone()[0])
+        self.assertIsNone(res['reaction_ms'])
+
 
 if __name__ == '__main__':
     unittest.main()

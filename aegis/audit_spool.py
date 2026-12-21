@@ -23,6 +23,8 @@ class Spool:
         self.row_limit = int(config.get('audit_spool_records', 50000))
         self.path = pathlib.Path(config.get('audit_spool_dir', '/var/lib/defense-agent-audit')) / 'inbox.db'
         self.loss_marker = pathlib.Path(config.get('runtime_dir', '/run/defense-agent')) / 'audit-loss.pending'
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise ValueError('Refusing symlink audit spool path')
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=5)
         self.db.execute('PRAGMA journal_mode=DELETE')
@@ -73,8 +75,8 @@ class Spool:
             count, size = self.db.execute('SELECT count(*),coalesce(sum(bytes),0) FROM inbox WHERE id<=?', (cursor,)).fetchone()
             if count:
                 self.db.execute('DELETE FROM inbox WHERE id<=?', (cursor,))
-                self.db.execute("UPDATE meta SET value=value-? WHERE key='bytes'", (size,))
-                self.db.execute("UPDATE meta SET value=value-? WHERE key='rows'", (count,))
+                self.db.execute("UPDATE meta SET value=max(0,value-?) WHERE key='bytes'", (size,))
+                self.db.execute("UPDATE meta SET value=max(0,value-?) WHERE key='rows'", (count,))
 
     def health(self):
         meta = dict(self.db.execute('SELECT key,value FROM meta'))
@@ -161,14 +163,31 @@ def consume(engine, spool):
     return len(rows)
 
 
+def write_producer_marker(marker, identity):
+    if marker.is_symlink():
+        raise ValueError('Refusing symlink producer marker')
+    temporary = marker.with_suffix('.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(json.dumps(identity))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, marker)
+    except BaseException:
+        try: os.unlink(temporary)
+        except OSError: pass
+        raise
+
+
 def forward(config, stream):
     from agent import process_snapshot
     boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     spool = Spool(config)
     identity=process_snapshot(os.getpid()) or {}
     identity['boot_id']=boot
-    marker=spool.path.parent/'producer.json'
-    temporary=marker.with_suffix('.tmp');temporary.write_text(json.dumps(identity));temporary.chmod(0o600);temporary.replace(marker)
+    write_producer_marker(spool.path.parent/'producer.json', identity)
     last_alert=0
     pending=b''
     try:

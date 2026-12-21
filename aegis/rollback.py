@@ -99,7 +99,10 @@ class Journal:
     @contextlib.contextmanager
     def lock(self):
         fd=os.open(self.root/'lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-        with os.fdopen(fd,'w') as out:
+        with os.fdopen(fd,'a') as out:
+            info=os.fstat(out.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+                raise ValueError('Unsafe rollback lock file')
             fcntl.flock(out,fcntl.LOCK_EX);yield
     def path(self,identifier):
         if not re.fullmatch('[a-f0-9]{32}',identifier):raise ValueError('Invalid receipt ID')
@@ -227,12 +230,26 @@ class Journal:
             public['restore']={k:r['before'][k] for k in ('sha256','uid','gid','mode')}
             public['restore']['mode']=oct(public['restore']['mode']);public['backup']=r['backup']
         return public
+    def show(self,identifier):
+        r=self.read(identifier)
+        out={k:r.get(k) for k in ('id','time','action','target','state','eligible','boot','history')}
+        for extra in ('expires_at','context','backup'):
+            if extra in r:out[extra]=r[extra]
+        if r.get('action')=='quarantine_account' and isinstance(r.get('before'),dict):
+            out['restore_preview']={k:r['before'].get(k) for k in ('uid','shell','expiry','locked')}
+        elif r.get('action')=='quarantine_persistence' and isinstance(r.get('before'),dict):
+            out['restore_preview']={k:r['before'].get(k) for k in ('sha256','uid','gid','mode')}
+            if isinstance(out['restore_preview'].get('mode'),int):
+                out['restore_preview']['mode']=oct(out['restore_preview']['mode'])
+        return out
     def apply(self,identifier,confirmation,reason):
         if not reason.strip() or len(reason)>500:raise ValueError('A reason of 1–500 characters is required')
         with self.lock():
             r=self.read(identifier)
             if r['state']=='restored':return {'id':identifier,'state':'restored','already_restored':True}
-            operator={'uid':os.getuid(),'sudo_uid':os.environ.get('SUDO_UID'),'reason':reason,'time':time.time()}
+            raw_sudo=os.environ.get('SUDO_UID')
+            sudo_uid=raw_sudo if isinstance(raw_sudo,str) and re.fullmatch(r'[0-9]{1,10}',raw_sudo) else None
+            operator={'uid':os.getuid(),'sudo_uid':sudo_uid,'reason':reason,'time':time.time()}
             try:
                 if digest(encoded(r))!=confirmation:raise ValueError('Receipt changed; generate a new plan')
                 self.check(r)
@@ -275,10 +292,14 @@ def main():
     if os.geteuid()!=0:raise SystemExit('Rollback requires root; use sudo')
     from agent import load_config
     p=argparse.ArgumentParser(description='AEGIS manual rollback: plan first, then apply with a reason')
-    p.add_argument('operation',choices=('list','plan','apply'));p.add_argument('receipt',nargs='?');p.add_argument('--confirm');p.add_argument('--reason');p.add_argument('--config',default='/etc/defense-agent/config.json');args=p.parse_args()
+    p.add_argument('operation',choices=('list','show','plan','apply'));p.add_argument('receipt',nargs='?');p.add_argument('--confirm');p.add_argument('--reason');p.add_argument('--pending',action='store_true',help='With list, omit already-restored receipts');p.add_argument('--config',default='/etc/defense-agent/config.json');args=p.parse_args()
     journal=Journal(load_config(args.config))
     try:
-        if args.operation=='list':result=[{k:r.get(k) for k in ('id','time','action','target','state','eligible','history')} for r in journal.entries()]
+        if args.operation=='list':
+            entries=journal.entries()
+            if args.pending:entries=[r for r in entries if r.get('state')!='restored']
+            result=[{k:r.get(k) for k in ('id','time','action','target','state','eligible','history')} for r in entries]
+        elif args.operation=='show':result=journal.show(args.receipt or '')
         elif args.operation=='plan':result=journal.plan(args.receipt or '')
         else:result=journal.apply(args.receipt or '',args.confirm or '',args.reason or '')
         print(json.dumps(result,indent=2))

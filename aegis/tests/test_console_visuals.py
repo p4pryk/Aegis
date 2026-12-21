@@ -893,4 +893,35 @@ class ConsoleVisuals(unittest.TestCase):
                 if slave>=0:os.close(slave)
                 os.close(master)
 
+    def test_export_bundle_manifest_permissions_and_fifo_input_refusal(self):
+        import hashlib,os
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);bundle=root/'handoff'
+            done=subprocess.run([sys.executable,script,'--demo','--filter','sshd','--sort','severity','--export-bundle',str(bundle),'--width','110','--height','30'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0,done.stderr)
+            self.assertIn('Wrote bundle',done.stdout)
+            self.assertEqual(bundle.stat().st_mode&0o777,0o700)
+            manifest_path=bundle/'manifest.json'
+            self.assertEqual(manifest_path.stat().st_mode&0o777,0o600)
+            manifest=json.loads(manifest_path.read_text())
+            self.assertEqual(manifest['schema'],'aegis-bundle-v1')
+            self.assertTrue(manifest['demo'])
+            self.assertEqual(manifest['filters']['query'],'sshd')
+            self.assertEqual(manifest['filters']['sort'],'severity')
+            expected={'snapshot.json','report.md','cases.csv','entities.csv','console.html'}
+            self.assertEqual(set(manifest['files']),expected)
+            for name,meta in manifest['files'].items():
+                artifact=bundle/name
+                self.assertEqual(artifact.stat().st_mode&0o777,0o600)
+                raw=artifact.read_bytes()
+                self.assertEqual(meta['bytes'],len(raw))
+                self.assertEqual(meta['sha256'],hashlib.sha256(raw).hexdigest())
+            # Refuses to overwrite an existing bundle directory or symlink.
+            again=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(bundle)],capture_output=True,text=True)
+            self.assertNotEqual(again.returncode,0);self.assertIn('already exists',again.stderr)
+            # read_json_file refuses a FIFO without blocking.
+            fifo=root/'pipe.json';os.mkfifo(fifo)
+            with self.assertRaises(ValueError):console.read_json_file(fifo)
+
 if __name__=='__main__':unittest.main()

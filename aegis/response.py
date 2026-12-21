@@ -34,6 +34,7 @@ def authorize_step(config, envelope, revalidate=True):
     path=pathlib.Path(config['data_dir'])/'incidents.db'
     db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3)
     try:
+        db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         row=db.execute('''SELECT c.version,c.status,c.kind,c.evidence_json,r.boot_id,r.policy_hash,r.deadline,
                                  s.action_json,s.request_json,s.status,c.subject,c.analysis_json
@@ -43,7 +44,8 @@ def authorize_step(config, envelope, revalidate=True):
         if not row:raise ValueError('Unknown case step')
         current_boot=pathlib.Path('/proc/sys/kernel/random/boot_id')
         boot=current_boot.read_text().strip() if current_boot.exists() else 'test-boot'
-        if row[0]!=version or row[1]!='recognized' or row[4]!=boot or row[5]!=policy_hash(config) or not in_response_window(row[6],time.time()) or row[9]!='running':
+        now=time.time()
+        if row[0]!=version or row[1]!='recognized' or row[4]!=boot or row[5]!=policy_hash(config) or not in_response_window(row[6],now) or row[9]!='running':
             raise ValueError('Case step expired or authorization changed')
         evidence=json.loads(row[3]);action=json.loads(row[7]);request=json.loads(row[8])
         if evidence.get('version')!=version or position>=len(evidence.get('allowed_actions',[])) or evidence['allowed_actions'][position]!=action:
@@ -77,6 +79,10 @@ def authorize_step(config, envelope, revalidate=True):
             scope='ssh_dedicated_source_ips' if row[2]=='ssh_session_account' else 'app_dedicated_source_ips' if row[2] in ('app_sql_account','app_sql_persistence') else None
             if not scope or request.get('ip') not in config.get(scope,[]) or not safe_ip(request.get('ip'),config):
                 raise ValueError('IP is outside dedicated response scope')
+            expires_at=request.get('expires_at');started_at=row[6]-120;limit=int(config.get('block_seconds',600))
+            if (type(expires_at) not in (int,float) or not math.isfinite(expires_at) or
+                not started_at<expires_at<=started_at+limit+1 or (revalidate and expires_at<=now)):
+                raise ValueError('Block expiry is outside authorized window')
         return request
     finally:db.close()
 
@@ -198,7 +204,8 @@ def advance(engine, identifier, now=None, stop=None):
                 raise RuntimeError('Executor did not verify action')
             out.update(executed_at=time.time(), execution_ms=round((time.monotonic()-started)*1000, 3))
             evidence = json.loads(engine.db.execute('SELECT evidence_json FROM cases WHERE id=?', (identifier,)).fetchone()[0])
-            out['reaction_ms'] = round((out['executed_at'] - max(e['event_time'] for e in evidence['events'])) * 1000, 3)
+            times = [e['event_time'] for e in evidence.get('events', []) if isinstance(e, dict) and type(e.get('event_time')) in (int, float) and math.isfinite(e['event_time'])]
+            out['reaction_ms'] = round((out['executed_at'] - max(times)) * 1000, 3) if times else None
             state = 'executed'
             if action['action'] == 'terminate_session':
                 engine.db.execute('UPDATE ssh_sessions SET active=0 WHERE identity=?',
@@ -229,14 +236,21 @@ def resume(engine, now, stop=None):
 def main():
     import argparse
     import fcntl
+    import os
     import pathlib
+    import stat
     from agent import Store, CorrelatedEngine, load_config, request_executor, shutdown_flag
     from maintenance import maintain
     parser=argparse.ArgumentParser();parser.add_argument('--config',default='/etc/defense-agent/config.json');args=parser.parse_args()
     config=load_config(args.config)
     stop=shutdown_flag()
     # One durable queue owner across restarts; never hold a SQLite lock during side effects.
-    with (pathlib.Path(config['data_dir'])/'response.lock').open('a') as lock:
+    lock_path=pathlib.Path(config['data_dir'])/'response.lock'
+    fd=os.open(lock_path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'a') as lock:
+        info=os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+            raise ValueError('Unsafe response lock file')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         store=Store(config)
         engine=CorrelatedEngine(config,store,lambda request:request_executor(engine.c,request))

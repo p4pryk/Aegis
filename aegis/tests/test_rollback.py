@@ -144,6 +144,21 @@ class Rollback(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'cannot be verified'):self.j.recover(context,request)
         self.assertEqual(self.executor.execute.call_count,1)
 
+    def test_show_sudo_uid_sanitization_and_unsafe_lock_refusal(self):
+        acct_id='f'*32
+        before={'uid':1001,'shell':'/bin/bash','expiry':'','locked':False,'shadow_hash':'SECRET_SHADOW_FP'}
+        self.j.save({'id':acct_id,'time':time.time(),'action':'quarantine_account','target':'lab_test','state':'contained','eligible':True,'boot':'boot','before':before,'after':{'uid':1001},'history':[]})
+        shown=self.j.show(acct_id)
+        self.assertEqual(shown['restore_preview'],{'uid':1001,'shell':'/bin/bash','expiry':'','locked':False})
+        self.assertNotIn('SECRET_SHADOW_FP',json.dumps(shown))
+        identifier=self.receipt();plan=self.j.plan(identifier)
+        with patch.dict(os.environ,{'SUDO_UID':'bad\nvalue'}),patch('agent.run',side_effect=lambda args:setattr(self,'network',None)):
+            self.j.apply(identifier,plan['confirmation'],'False positive')
+        self.assertIsNone(self.j.read(identifier)['history'][-1]['sudo_uid'])
+        lock_file=self.j.root/'lock';lock_file.chmod(0o644)
+        with self.assertRaisesRegex(ValueError,'Unsafe rollback lock'):
+            with self.j.lock():pass
+
 
 class FirewallFormat(unittest.TestCase):
     def test_nft_list_set_json_distinguishes_ownership_and_absence(self):

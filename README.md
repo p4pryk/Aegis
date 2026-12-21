@@ -162,6 +162,7 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--export-entities FILE` | Write the entity table (respecting `--filter`, `--severity` and `--entity-type`) as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests, UTC timestamp) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state (including storage, queue, review and audit stream-gap counts), collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case (including loaded `review_cases`). |
+| `--export-bundle DIR` | Create a new owner-only directory (`0700`, refusing existing paths/symlinks) containing a complete offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html`, plus `manifest.json` with SHA-256 checksums and filter metadata; all files `0600`) and exit. |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
 ```bash
@@ -342,10 +343,12 @@ The installer leaves SSH configuration unchanged. If the host does not emit the 
 The installer checks platform/configuration/free space, snapshots managed code/configuration/unit files under root-private `/var/lib/defense-agent-releases/`, and attempts restoration if installation fails. Incident databases and response receipts are never reverted. Save the printed release-backup path. To roll back a completed deployment:
 
 ```sh
+sudo python3 aegis/lifecycle.py list
+sudo python3 aegis/lifecycle.py verify
 sudo python3 aegis/lifecycle.py rollback /var/lib/defense-agent-releases/BACKUP_ID
 ```
 
-Rollback refuses if managed files changed after installation, preserving operator edits. New deployment snapshots also detect nested directory ownership, permissions and empty-directory additions or removals. Snapshots created before this change retain their original file-focused checks and cannot detect every nested-directory change. `recover` is for an inspected, incomplete deployment. `uninstall BACKUP_PATH` removes verified managed code, units and sensor configuration while retaining incident data, configuration, receipts and release backups. It does not restore disabled application accounts or remove independent firewall rules. Existing timed AEGIS IP blocks retain their expiry; loaded audit rules can remain until reboot. Deployment snapshots contain private configuration and must not be committed or shared. Package installation itself is not reversed, and database schema downgrades are not promised.
+`list` prints available release backups and whether each is sealed; `verify [BACKUP_PATH]` performs a read-only drift and integrity check against the latest (or specified) sealed manifest and exits non-zero if managed files changed or contain symlinks. Rollback refuses if managed files changed after installation, preserving operator edits. New deployment snapshots also detect nested directory ownership, permissions and empty-directory additions or removals. Snapshots created before this change retain their original file-focused checks and cannot detect every nested-directory change. `recover` is for an inspected, incomplete deployment. `uninstall BACKUP_PATH` removes verified managed code, units and sensor configuration while retaining incident data, configuration, receipts and release backups. It does not restore disabled application accounts or remove independent firewall rules. Existing timed AEGIS IP blocks retain their expiry; loaded audit rules can remain until reboot. Deployment snapshots contain private configuration and must not be committed or shared. Package installation itself is not reversed, and database schema downgrades are not promised.
 
 ### Local incident handling
 
@@ -506,12 +509,13 @@ Run `sudo python3 aegis/live-system-source-tests.py` only on the isolated test V
 New executor actions produce a root-private receipt before changing the host and mark it reversible only after verifying the resulting state. The incident chain shows the receipt ID. Historical containment remains recorded; rollback is a separate administrative event and never changes the model verdict. The model and unprivileged console cannot invoke rollback.
 
 ```bash
-sudo python3 /opt/defense-agent/rollback.py list
+sudo python3 /opt/defense-agent/rollback.py list --pending
+sudo python3 /opt/defense-agent/rollback.py show RECEIPT_ID
 sudo python3 /opt/defense-agent/rollback.py plan RECEIPT_ID
 sudo python3 /opt/defense-agent/rollback.py apply RECEIPT_ID --confirm PLAN_CONFIRMATION --reason "Reviewed false positive"
 ```
 
-`plan` is read-only and prints the exact effect, original account settings or file metadata to restore, and a confirmation value. `apply` rechecks the state under the executor's shared lock, requires a reason, and records the root UID, optional sudo UID, reason, timestamps and outcome. A changed receipt requires a new plan. Repeated successful rollback is a no-op; interrupted or uncertain operations require manual review and are never automatically retried. There is no timed or model-triggered rollback.
+`list --pending` omits already-restored receipts, and `show` prints a read-only summary of one receipt (including restore preview metadata without shadow fingerprints). `plan` is read-only and prints the exact effect, original account settings or file metadata to restore, and a confirmation value. `apply` rechecks the state under the executor's shared lock, requires a reason, and records the root UID, optional sudo UID, reason, timestamps and outcome. A changed receipt requires a new plan. Repeated successful rollback is a no-op; interrupted or uncertain operations require manual review and are never automatically retried. There is no timed or model-triggered rollback.
 
 | Action | Manual rollback behavior |
 | --- | --- |
@@ -600,6 +604,14 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-21 — Security boundary hardening, release integrity checks, rollback triage and offline incident bundles
+
+- Tighten configuration validation in `policy.py` and `agent.load_config`: require JSON object configs, reject non-string/boolean entries and oversized lists in `protected_ips`, validate `ssh_dedicated_source_ips`, `app_dedicated_source_ips` and `ssh_account_creator_allowlist`, and enforce explicit bounds on `block_seconds` (`1–3600`), `analysis_timeout_seconds` (`5–3600`) and boolean toggles.
+- Harden runtime and privilege boundaries across services: enforce `PRAGMA query_only=ON` in `ai_worker.py`, `response.authorize_step` and the `install.sh` health probe; cap model/IMDS HTTP response reads (`256 KiB` / `32 KiB`) and `Retry-After` cooldowns (`<= 3600s`) and validate worker state files with `O_NOFOLLOW`/ownership/mode checks plus graceful `SIGTERM`/`SIGINT` shutdown in `ai_worker.py` and `agent.serve_executor`.
+- Validate `block_ip` `expires_at` bounds inside `response.authorize_step`, guard `reaction_ms` against empty evidence event lists, harden `response.lock` and `rollback.Journal.lock` with `O_NOFOLLOW`/`0600`/`fstat` ownership checks, sanitize `SUDO_UID` in `rollback.py`, close the `credential_socket` bind umask race and make `health.json`, `producer.json`, `manifest.json` and `install.sh` config migrations atomic with symlink refusal; refuse symlink DBs in `Store`/`Spool`, clamp `Spool.acknowledge` counters non-negative and close missing `[ -L ]` guards in `install.sh`.
+- Add operational product workflows: `console.py --export-bundle DIR` creates a private (`0700`/`0600`) tamper-evident offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html` and SHA-256 `manifest.json`, refusing existing paths/symlinks) and hardens `--data-file`/`--compare`/`--since-last` with bounded regular-file reads; `lifecycle.py list` and `verify [BACKUP_PATH]` add read-only release listing and drift/integrity verification; `rollback.py show RECEIPT_ID` and `list --pending` streamline operator rollback triage; `doctor.py` surfaces journal drops/cursor gaps, collector parse errors and open manual-review cases.
+- Validated offline only: **492 unit tests** pass (9 root/Linux-only skips), plus `python3 -m compileall -q aegis` and `bash -n aegis/*.sh`. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-21 — Operational view filtering, continuation navigation, gap fidelity and CLI tool hardening
 
