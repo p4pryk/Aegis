@@ -18,20 +18,49 @@ def when(value):
     except (TypeError, ValueError, OverflowError, OSError): return 'time unavailable'
 
 
+def cases_csv(data, query='', severity=None, sort='recent'):
+    """Loaded cases as CSV. Formula cells are neutralised and 32+ hex tokens are redacted."""
+    import csv, io
+    from console import narrowed, ordered_cases
+    guard = lambda value: "'"+value if str(value)[:1] in ('=', '+', '-', '@', '\t', '\r') else str(value)
+    flat = lambda value: guard(TOKEN.sub('[redacted]', safe(value).replace('\n', ' ')).strip())
+    shown = narrowed(data, query, severity)
+    stream = io.StringIO(); writer = csv.writer(stream, lineterminator='\n')
+    writer.writerow(('id', 'updated_utc', 'kind', 'label', 'level', 'status', 'subject', 'evidence_events', 'evidence_links', 'signals', 'verified_actions', 'summary'))
+    for case in ordered_cases(shown, sort):
+        view = case_display(case); evidence = decoded(case.get('evidence_json'), {}) or {}; actions = decoded(case.get('result_json'), []) or []
+        events = evidence.get('events', []) if isinstance(evidence, dict) else []
+        edges = evidence.get('edges', []) if isinstance(evidence, dict) else []
+        signals = [s.get('kind', '') for s in (evidence.get('signals', []) if isinstance(evidence, dict) else []) if isinstance(s, dict) and s.get('kind')]
+        verified = sum(isinstance(a, dict) and a.get('status') == 'executed' and (a.get('result') or {}).get('verified') is True for a in (actions if isinstance(actions, list) else []))
+        cell = lambda value: guard(safe(value).replace('\n', ' ').strip())
+        writer.writerow((cell(case.get('id', '')), when(case.get('updated_at')), cell(case.get('kind', '')), view['label'], view['level'], cell(case.get('status', '')),
+                         flat(case.get('subject', '--')), len(events), len(edges), ';'.join(signals), verified, flat(view['summary'])))
+    return stream.getvalue()
+
+
 def markdown(data, now, demo=False, case_id=None, baseline=None):
-    from console import agent_state, chain_lines, model_state, worker_state
-    from monitoring import visible_sources
+    from console import agent_state, chain_lines, find_case, model_state, worker_state
+    from monitoring import visible_sources, audit_stream_counts
     from entities_view import extract, related
     cases = sorted(data.get('cases', []), key=lambda c: c.get('updated_at', 0), reverse=True)
-    if case_id: cases = [c for c in cases if c.get('id') == case_id]
-    health = data.get('sensor_health', {}); model, model_status, _ = model_state(data, now)
+    if case_id:
+        found = find_case(data, case_id)
+        cases = [found] if found else []
+    health = data.get('sensor_health', {}); spool = health.get('audit_spool', {}); storage = data.get('storage_health', {}); queue = data.get('queue_counts', {})
+    model, model_status, _ = model_state(data, now)
+    stream_total, stream_reviewed, _ = audit_stream_counts(spool)
     out = ['# AEGIS incident report', '', f'Generated {when(now)} from a read-only console snapshot.',
            '', '> **Synthetic demo dataset — not a recording of a host.**' if demo else '> Recorded state at generation time. This report is not a live host-state check and does not certify containment.', '']
     out += ['## Agent state', '', '| Item | Recorded value |', '| --- | --- |',
             f'| Agent | {agent_state(data, now)[0]} |', f"| Response policy | {clean(str(data.get('heartbeat', {}).get('response_mode', 'unknown')).upper())} |",
             f"| Model | {clean(model_status)} — {model.get('hourly_calls', '--')}/{model.get('cap', '--')} calls this hour, reserve {model.get('reserve', '--')} |",
-            f'| Response worker | {worker_state(data, now)[0]} |', f"| Kernel audit lost | {clean(health.get('audit', {}).get('lost', '--'))} |",
-            f"| Audit inbox rejected | {clean(health.get('audit_spool', {}).get('dropped', '--'))} |", '']
+            f'| Response worker | {worker_state(data, now)[0]} |',
+            f"| Storage | {storage.get('database_used_bytes', 0)/1048576:.1f} MiB ({'PRESSURE' if storage.get('pressure') else 'within target'}) |",
+            f"| Analysis queue | {queue.get('awaiting_analysis', 0)} awaiting, {queue.get('collecting', 0)} collecting |",
+            f"| Items requiring review | {len(data.get('review_cases', []))} |",
+            f"| Kernel audit lost | {clean(health.get('audit', {}).get('lost', '--'))} |",
+            f"| Audit inbox rejected / stream gaps | {clean(spool.get('dropped', '--'))} / {clean(stream_total if stream_total is not None else 'unknown')} (reviewed {clean(stream_reviewed)}) |", '']
     out += ['## Collectors', '', '| Source | Status | Note |', '| --- | --- | --- |']
     out += [f"| {clean(s['name'])} | {clean(s['status'])} | {clean(s.get('reason', ''))} |" for s in visible_sources(data, now)]
     out += ['', f'## Cases ({len(cases)})', '']

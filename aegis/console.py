@@ -303,7 +303,7 @@ def narrowed(data,query='',severity=None):
     cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and matches(case_text(c),query)]
     return dict(data,observations=events,cases=cases)
 
-def case_lines(data,width,selected=None,sort='recent',pins=()):
+def case_lines(data,width,selected=None,sort='recent',pins=(),filtered=False):
     from entities_view import Rows
     lines=Rows();lines.spans={}
     for case in ordered_cases(data,sort,pins):
@@ -341,7 +341,7 @@ def case_lines(data,width,selected=None,sort='recent',pins=()):
                 av=action_display(action)
                 add([(GLYPHS[av['level']]+' ',av['level']+'-b'),(av['message'],av['level']),(' ','neutral'),pill(av['label'],av['level'])],av['level'])
         lines.spans[case.get('id')]=(start,len(lines));lines.append(Line(' '*width))
-    return lines or wrapped('Waiting for the first incident.',width)
+    return lines or wrapped('No cases match the active filter (Esc clears).' if filtered else 'Waiting for the first incident.',width)
 
 EVENT_ROW=re.compile(r'^#(\d+) (\S+) \[([^\]]+)\] (\w+): (.*)$')
 LINK_ROW=re.compile(r'^#(\d+) -> #(\d+) \[([A-Z ]+)\] (.*)$')
@@ -395,6 +395,11 @@ def chain_lines(data,width,case_id=None):
 def ordered_events(data):
     return sorted(data.get('observations',[]),key=lambda e:e.get('time',0),reverse=True)
 
+def event_naming_cases(data,event):
+    subject=str((event or {}).get('subject','')).strip()
+    if not subject or subject=='--':return []
+    return [c for c in ordered_cases(data) if subject.lower() in case_text(c).lower()]
+
 def event_detail(data,event,width):
     """Every recorded field of one observation, plus the loaded cases that name its subject."""
     import datetime
@@ -408,8 +413,7 @@ def event_detail(data,event,width):
     for key,value in shown:
         text=re.sub(r'\b[0-9a-f]{32,}\b','[identifier redacted]',safe(value),flags=re.I)
         lines+=wrap_parts([(str(key).ljust(13).replace(' ','\xa0'),'dim'),(text,'accent2' if key in ('source','kind') else 'strong' if key=='subject' else 'neutral')],width,indent=13)
-    subject=str(event.get('subject','')).strip()
-    naming=[c for c in ordered_cases(data) if subject and subject!='--' and subject.lower() in case_text(c).lower()]
+    naming=event_naming_cases(data,event)
     lines+=[Line(' '*width)]+wrap_parts([('▍','accent'),('CASES NAMING THIS SUBJECT','heading'),(' — context only; the event may not be part of their evidence','dim')],width)
     for case in naming[:8]:
         shown_case=case_display(case)
@@ -418,7 +422,7 @@ def event_detail(data,event,width):
     lines+=[Line(' '*width)]+wrap_parts([('One recorded observation from the bounded event stream. It is not a verdict and never authorizes a response.','dim')],width)
     return lines
 
-def event_lines(data,width,cursor=None):
+def event_lines(data,width,cursor=None,filtered=False):
     from entities_view import Rows
     lines=Rows();events=ordered_events(data)
     if width>=96 and events:
@@ -434,7 +438,7 @@ def event_lines(data,width,cursor=None):
         view=event_display(event);level=view['level'];start=len(lines);lines.spans.append(None)
         lines.extend(wrap_parts([('▶ ','accent-b') if index==cursor else (GLYPHS[level]+' ',level+'-b' if level!='neutral' else 'dim'),(stamp(event.get('time')),'strong' if index==cursor else 'dim'),(' '+str(event.get('source','--')),'accent2'),(' ›','dim'),(' '+str(event.get('subject','--')),'strong' if level!='neutral' else 'neutral')],width,indent=2,level=level))
         lines.extend(wrap_parts([(view['message'],level if level!='neutral' else 'muted')],width,indent=2,level=level,first=[('  ','neutral')]));lines.spans[-1]=(start,len(lines));lines.append(Line(' '*width))
-    return lines or wrapped('Waiting for events.',width)
+    return lines or wrapped('No events match the active filter (Esc clears).' if filtered else 'Waiting for events.',width)
 
 def source_lines(data,width,now):
     from monitoring import visible_sources
@@ -490,8 +494,11 @@ def source_lines(data,width,now):
 def help_lines(width):
     rows=[seg([('▍','accent'),('KEYS','heading')],width)]
     for keys,text in (('1 – 9, 0','switch view: overview, events, cases, chain, sources, responses, review, queue, insights, entities'),('Tab / Shift-Tab','next / previous view'),
-                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in the chain view'),('↑ ↓  Enter','in events, cases, entities, responses, review, queue and changes: move the selection; Enter inspects the event, opens the chain, filters cases or jumps to the changed view'),('Backspace','return to the previous view and selection after drilling down with Enter'),('x  y','cases: pin the selected case to the top (this session only) / ask the terminal to copy the selected id, entity or subject'),('T','timeline: the evidence of every loaded case on one time axis'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse: wheel scrolls, a click switches tab or selects a row, a second click opens it'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
-                      ('/','filter events and cases by text; Enter applies, Esc clears'),('f','cycle severity filter: all → suspicious and above → errors only'),
+                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in chain · next / previous lane in timeline'),('R','chain: jump to the first related case sharing a recorded entity'),
+                      ('↑ ↓  Enter','in events, cases, entities, responses, review, queue, changes and timeline: move the selection; Enter inspects the event, opens the chain, filters cases or jumps to the changed view'),
+                      ('f  o','in event detail: filter cases by the event subject / open the latest loaded case naming it'),
+                      ('Backspace','return to the previous view and selection after drilling down with Enter, R, f or o'),('x  y','cases: pin the selected case to the top (this session only) / ask the terminal to copy the selected id, entity or subject'),('T','timeline: the evidence of every loaded case on one time axis'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse: wheel scrolls, a click switches tab or selects a row, a second click opens it'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
+                      ('/','filter events, cases and entities by text; Enter applies, Esc clears'),('f','cycle severity filter (events, cases, entities): all → suspicious and above → errors only'),
                       ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
         rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
     rows+=[Line(' '*width),seg([('▍','accent'),('LEGEND','heading')],width)]
@@ -505,12 +512,15 @@ VIEW_KEYS={'events':(('↑↓','select'),('↵','fields'),('y','copy')),'cases':
            'entities':(('↑↓','select'),('↵','filter cases'),('s','type'),('y','copy')),'chain':(('n/p','case'),('j/k','scroll'),('y','copy')),
            'responses':(('↑↓','select'),('↵','chain'),('y','copy')),'review':(('↑↓','select'),('↵','chain'),('y','copy')),
            'queue':(('↑↓','select'),('↵','chain'),('y','copy')),'changes':(('↑↓','select'),('↵','open'),('y','copy'),('C','baseline'),('Esc','close')),
-           'event':(('j/k','scroll'),('y','copy'),('Esc','close')),'overlay':(('j/k','scroll'),('Esc','close'))}
+           'timeline':(('n/p','lane'),('↵','chain'),('y','copy'),('j/k','scroll'),('Esc','close')),
+           'event':(('j/k','scroll'),('f','filter cases'),('o','open case'),('y','copy'),('Esc','close')),'overlay':(('j/k','scroll'),('Esc','close'))}
 EXTRA_KEYS=(('/','filter'),('c','changes'),('T','timeline'),('f','severity'),('t','theme'),('⇥','next'))
 KEYS=(('0-9','views'),)+tuple(k for group in VIEW_KEYS.values() for k in group)+EXTRA_KEYS+(('?','help'),('q','quit'))
 
-def footer_keys(width,mode='both',note='',can_back=False):
-    fixed=[('0-9','views')]+([('Bksp','back')] if can_back and mode not in ('overlay','changes','event') else [])+list(VIEW_KEYS.get(mode,(('j/k','scroll'),)))
+def footer_keys(width,mode='both',note='',can_back=False,has_related=False):
+    view_keys=list(VIEW_KEYS.get(mode,(('j/k','scroll'),)))
+    if mode=='chain' and has_related:view_keys.insert(1,('R','related'))
+    fixed=[('0-9','views')]+([('Bksp','back')] if can_back and mode not in ('overlay','changes','timeline','event') else [])+view_keys
     tail=[('?','help'),('q','quit')];extras=list(EXTRA_KEYS)
     size=lambda items:sum(cells(key)+cells(label)+5 for key,label in items)
     room=width-(cells(note)+2 if note else 0)
@@ -519,10 +529,10 @@ def footer_keys(width,mode='both',note='',can_back=False):
     if size(fixed+tail)>room:fixed=[]
     return fixed+extras+tail
 
-def footer(width,prompt=None,note='',mode='both',can_back=False):
+def footer(width,prompt=None,note='',mode='both',can_back=False,has_related=False):
     if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
     parts=[]
-    for key,label in footer_keys(width,mode,note,can_back):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
+    for key,label in footer_keys(width,mode,note,can_back,has_related):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
 def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None,pins=(),detail=None,can_back=False):
@@ -532,8 +542,9 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         return Frame((compact+[' '*width]*height)[:max(0,height-1)]+[fit('[q] quit',width)])
     lines=header(data,width,mode,now,paused,error,roomy=height>=30)+alerts(data,width,now,error)
     shown=narrowed(data,query,severity) if mode in ('both','events','cases') else data
+    active_filter=bool(query or severity)
     filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])
-    applied=0;extent=0;items=0;picked=None;origin=None;spans=[];tab_row=len(lines)-2-len(alerts(data,width,now,error))
+    applied=0;extent=0;items=0;picked=None;origin=None;spans=[];has_related=False;tab_row=len(lines)-2-len(alerts(data,width,now,error))
     def pane(title,body,context=(),focus=None):
         nonlocal applied,extent,origin
         lines.extend(context)
@@ -561,9 +572,17 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         spans=list(body.spans)
     elif overlay=='timeline':
         from timeline_view import lines as timeline_lines
-        pane('TIMELINE · evidence of every loaded case on one axis',timeline_lines(data,inner,now),[seg([(' Recorded evidence times across the loaded cases','dim'),('   T closes','dim')],width)])
+        raw=timeline_lines(data,inner,now);items=len(raw.items)
+        position=min(max(0,cursor),items-1) if cursor is not None and items else None
+        body=timeline_lines(data,inner,now,position) if position is not None else raw
+        picked=body.items[position] if position is not None else None
+        pane('TIMELINE · evidence of every loaded case on one axis',body,
+             [seg([(' Recorded evidence times across the loaded cases','dim'),('   n/p lane · Enter opens chain · j/k scroll · T closes' if position is not None else '   T closes','dim')],width)])
+        spans=list(body.spans)
     elif overlay=='event':
-        pane('EVENT · recorded observation',event_detail(data,detail or {},inner),[seg([(' One observation from the event stream','dim'),('   y copies subject · Enter or Esc closes','dim')],width)])
+        naming=event_naming_cases(data,detail or {})
+        hint='   f filter cases · o open case · y copy · Esc closes' if naming else '   f filter cases · y copy · Esc closes'
+        pane('EVENT · recorded observation',event_detail(data,detail or {},inner),[seg([(' One observation from the event stream','dim'),(hint,'dim')],width)])
     elif overlay:pane('HELP',help_lines(inner))
     elif mode=='both':
         top=tiles(data,width,now,history) if height>=28 and width>=76 else []
@@ -574,11 +593,11 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         body_rows=max(0,height-len(lines)-2)
         if width>=100 and body_rows>=3:
             left=max(34,(width-1)*42//100);right=width-1-left
-            lines.extend(hstack([panel('EVENTS · latest first',event_lines(shown,left-4),left,body_rows),panel('ASSESSMENT / RESPONSE',case_lines(shown,right-4),right,body_rows,hint=HOLD)]))
+            lines.extend(hstack([panel('EVENTS · latest first',event_lines(shown,left-4,filtered=active_filter),left,body_rows),panel('ASSESSMENT / RESPONSE',case_lines(shown,right-4,filtered=active_filter),right,body_rows,hint=HOLD)]))
         elif body_rows>=6:
             case_rows=body_rows//2;event_rows=body_rows-case_rows
-            lines.extend(panel('ASSESSMENT / RESPONSE',case_lines(shown,inner),width,case_rows,hint=HOLD));lines.extend(panel('EVENTS · latest first',event_lines(shown,inner),width,event_rows))
-        else:lines.extend(clip(row,width) for row in case_lines(shown,width)[:body_rows])
+            lines.extend(panel('ASSESSMENT / RESPONSE',case_lines(shown,inner,filtered=active_filter),width,case_rows,hint=HOLD));lines.extend(panel('EVENTS · latest first',event_lines(shown,inner,filtered=active_filter),width,event_rows))
+        else:lines.extend(clip(row,width) for row in case_lines(shown,width,filtered=active_filter)[:body_rows])
     elif mode=='insights':
         from insights_view import lines as insight_lines
         top=tiles(data,width,now,history) if height>=34 and width>=76 else []
@@ -593,7 +612,7 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         listed=ordered_events(shown);items=len(listed)
         position=min(max(0,cursor),items-1) if cursor is not None and items else None
         picked=listed[position] if position is not None else None
-        body=event_lines(shown,inner,position)
+        body=event_lines(shown,inner,position,filtered=active_filter)
         pane('EVENTS · latest first',body,[seg([(' ','neutral')]+facts([('Loaded',len(data.get('observations',[])),'neutral'),('Shown',len(shown.get('observations',[])),'strong')])+[('   ','neutral')]+filters+([('↑↓ select · Enter shows the recorded fields','dim')] if position is not None else []),width)],
              focus=getattr(body,'spans',[None])[position] if position is not None and getattr(body,'spans',None) else None)
         spans=list(getattr(body,'spans',[]))
@@ -601,25 +620,32 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         ids=[c.get('id') for c in ordered_cases(shown,sort,pins)];items=len(ids)
         position=min(max(0,cursor),items-1) if cursor is not None and items else None
         picked=ids[position] if position is not None else None
-        body=case_lines(shown,inner,picked,sort,pins)
+        body=case_lines(shown,inner,picked,sort,pins,filtered=active_filter)
         pane('ASSESSMENT / RESPONSE',body,[seg([(' ','neutral')]+facts([('Loaded',len(data.get('cases',[])),'neutral'),('Shown',len(shown.get('cases',[])),'strong'),('Sort',sort,'accent')]+([('Pinned',sum(i in pins for i in ids),'warning')] if pins else []))+[('   ','neutral')]+filters+([('↑↓ select · Enter opens the chain · x pins','dim')] if items else []),width)],
              focus=getattr(body,'spans',{}).get(picked))
         spans=[getattr(body,'spans',{}).get(i) for i in ids]
     elif mode=='entities':
         from entities_view import lines as entity_lines
-        body=entity_lines(data,inner,now,None,entity_type);items=len(body.entities)
+        body=entity_lines(data,inner,now,None,entity_type,query=query,severity=severity);items=len(body.entities)
         position=min(max(0,cursor),items-1) if cursor is not None and items else None
-        if position is not None:body=entity_lines(data,inner,now,position,entity_type);picked=body.entities[position]['value']
+        if position is not None:body=entity_lines(data,inner,now,position,entity_type,query=query,severity=severity);picked=body.entities[position]['value']
         row=body.spans[position] if position is not None else None
-        pane('ENTITIES · addresses, accounts, paths and services that recur',body,[seg([(' ','neutral')]+facts([('Entities',items,'strong'),('Type',entity_type or 'all','accent')])+[('   ↑↓ select · Enter filters cases by the entity · s cycles type','dim')],width)],
+        stats=[('Shown',f'{items}/{body.total}','strong')] if (active_filter or entity_type) else [('Entities',items,'strong')]
+        pane('ENTITIES · addresses, accounts, paths and services that recur',body,[seg([(' ','neutral')]+facts(stats+[('Type',entity_type or 'all','accent')])+[('   ','neutral')]+filters+[('↑↓ select · Enter filters cases · s type','dim')],width)],
              focus=(row,row+1) if row is not None else None)
         spans=[(r,r+1) for r in body.spans]
     elif mode=='chain':
+        from entities_view import related
         ordered=sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True);ids=[c['id'] for c in ordered]
         current=case_id if case_id else (ids[0] if ids else None)
-        picked=current if find_case(data,current) else None
+        current_case=find_case(data,current)
+        picked=current if current_case else None
+        linked=related(data,current_case) if current_case else []
+        has_related=bool(linked)
         position=f'{ids.index(current)+1} of {len(ids)}' if current in ids else ('review' if picked else '-- of '+str(len(ids)))
-        pane('INCIDENT CHAIN',chain_lines(data,inner,case_id),[seg([(' ','neutral')]+facts([('Case',position,'strong'),('Selected',current or 'none','muted')])+[('   n/p select · recorded evidence, read-only','dim')],width)])
+        info=[('Case',position,'strong'),('Selected',current or 'none','muted')]+([('Related',len(linked),'accent')] if linked else [])
+        hint='   n/p case · R related · recorded evidence, read-only' if linked else '   n/p select · recorded evidence, read-only'
+        pane('INCIDENT CHAIN',chain_lines(data,inner,case_id),[seg([(' ','neutral')]+facts(info)+[(hint,'dim')],width)])
     elif mode=='sources':pane('SOURCE HEALTH',source_lines(data,inner,now),[source_strip(data,width,now,False)])
     elif mode=='queue':
         raw=queue_lines(data,inner,now);items=len(raw.items)
@@ -644,15 +670,15 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         spans=list(body.spans)
     lines=lines[:max(0,height-2)]
     lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
-    footer_mode=overlay if overlay in ('changes','event') else ('overlay' if overlay else mode)
-    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),footer_mode,can_back=can_back)
+    footer_mode=overlay if overlay in ('changes','timeline','event') else ('overlay' if overlay else mode)
+    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),footer_mode,can_back=can_back,has_related=has_related)
     frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
-    if query and not overlay and mode in ('both','events','cases'):
+    if query and not overlay and mode in ('both','events','cases','entities'):
         first=tab_row+2
         for n in range(first,max(first,len(frame)-2)):frame[n]=mark(frame[n],query)
     frame.items=items;frame.cursor=min(max(0,cursor or 0),max(0,items-1));frame.picked=picked;frame.tabs=tuple(tab_spans(width,mode));frame.tab_row=tab_row
     # Screen row of the first body line and each selectable item's body rows, for mouse selection.
-    frame.origin=origin;frame.spans=spans if (not overlay or overlay=='changes') and origin is not None else []
+    frame.origin=origin;frame.spans=spans if (not overlay or overlay in ('changes','timeline')) and origin is not None else []
     return frame
 
 def read_snapshot(database,case_id=None):
@@ -681,7 +707,7 @@ def read_snapshot(database,case_id=None):
         return {'response_steps':steps[:200],'response_steps_more':len(steps)>200,'cases':cases,'observations':events,'metrics':metrics,'review_cases':reviews[:200],'review_more':len(reviews)>200,**read_queue(conn),**states,**read_receipts(database)}
     finally:conn.close()
 
-def report(data,width,mode,case_id=None,error=None,now=None):
+def report(data,width,mode,case_id=None,error=None,now=None,query='',severity=None):
     """Complete, untruncated text of one detail view for --snapshot."""
     now=time.time() if now is None else now
     if mode=='chain':return logo(width)+chain_lines(data,width,case_id)
@@ -691,7 +717,7 @@ def report(data,width,mode,case_id=None,error=None,now=None):
         return logo(width)+source_heading(width,'INSIGHTS')+insight_lines(data,width,now)
     if mode=='entities':
         from entities_view import lines as entity_lines
-        return logo(width)+source_heading(width,'ENTITIES')+entity_lines(data,width,now)
+        return logo(width)+source_heading(width,'ENTITIES')+entity_lines(data,width,now,query=query,severity=severity)
     if mode=='queue':output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+decorate(queue_lines(data,width,now),width)
     else:
         from response_view import history_lines
@@ -756,6 +782,9 @@ def main():
     parser.add_argument('--export-report',metavar='FILE',help='Write a Markdown incident report (all cases, or --case ID) and exit')
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
+    parser.add_argument('--export-cases',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as CSV and exit')
+    parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, --snapshot, --export-cases and --export-entities')
+    parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot, --export-cases and --export-entities')
     parser.add_argument('--compare',metavar='FILE',help='Print what changed since a snapshot saved with --save-snapshot and exit; in the live console, use it as the baseline for c')
     parser.add_argument('--since-last',metavar='FILE',help='Compare against the snapshot kept in FILE from the previous run, then replace FILE with the current snapshot when the run ends')
     parser.add_argument('--check',action='store_true',help='Print a one-line health summary and exit 0 (ok), 1 (attention) or 2 (state unavailable)')
@@ -767,7 +796,7 @@ def main():
     parser.add_argument('--json',action='store_true',help='JSON output for --check, --find, --compare with --snapshot, and --follow (one object per line)')
     parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
     parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
-    args=parser.parse_args();data={};error=None
+    args=parser.parse_args();data={};error=None;query_filter=safe(args.filter).replace('\n',' ').strip()
     def load(selected=None):
         if args.demo:
             from demo_data import snapshot
@@ -879,7 +908,7 @@ def main():
         noted=next((e for e in flagged if any(str(e.get('subject','')).lower() in case_text(c).lower() for c in data.get('cases',[]))),next(iter(flagged),None))
         if noted:frames.append(('event','Event',render(data,width,height,'events',error=error,now=now,overlay='event',detail=noted)))
         write_private(args.export_html,document(frames,args.theme,demo=args.demo,now=now));return
-    if args.export_report or args.save_snapshot or args.export_entities:
+    if args.export_report or args.save_snapshot or args.export_entities or args.export_cases:
         if error:raise SystemExit('Event store unavailable; nothing was written.')
         if args.export_report:
             from report_export import markdown
@@ -887,7 +916,10 @@ def main():
         if args.save_snapshot:write_private(args.save_snapshot,json.dumps(data,default=str))
         if args.export_entities:
             from entities_view import csv_text
-            write_private(args.export_entities,csv_text(data))
+            write_private(args.export_entities,csv_text(data,query=query_filter,severity=args.severity))
+        if args.export_cases:
+            from report_export import cases_csv
+            write_private(args.export_cases,cases_csv(data,query=query_filter,severity=args.severity))
         if args.since_last and args.export_report:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
         return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -905,7 +937,7 @@ def main():
         elif args.timeline:
             from timeline_view import lines as timeline_lines
             output=logo(width)+source_heading(width,'TIMELINE')+timeline_lines(data,width,frozen)
-        else:output=report(data,width,mode,args.case,error,frozen)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,note=saved_note())
+        else:output=report(data,width,mode,args.case,error,frozen,query=query_filter,severity=args.severity)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,query=query_filter[:48],severity=args.severity,note=saved_note())
         colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
         depth=color_depth()
         print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
@@ -913,7 +945,7 @@ def main():
         return
     import termios,tty
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
-    theme=args.theme;depth=color_depth();query='';severity=None;overlay=False;prompt=None;history=collections.deque(maxlen=240)
+    theme=args.theme;depth=color_depth();query=query_filter[:48];severity=args.severity;overlay=False;prompt=None;history=collections.deque(maxlen=240)
     drawn=None;lines=None;pending=collections.deque();modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
     pins=set();detail=None;pickers=('events','cases','entities','responses','review','queue')
     overlay_offset=0;overlay_cursor=0;back_stack=collections.deque(maxlen=32)
@@ -938,12 +970,12 @@ def main():
             # Queued filter text and queued scrolling are drawn once, when the queue is empty: neither needs a fresh frame.
             waiting=bool(pending) and lines is not None and (prompt is not None or KEYMAP.get(pending[0]) in MOVES or re.fullmatch(rb'\x1b\[<6[45];\d+;\d+[Mm]',pending[0]) is not None)
             if inputs!=drawn and not waiting:
-                active_cursor=overlay_cursor if overlay=='changes' else (cursor if not overlay and mode in pickers else None)
+                active_cursor=overlay_cursor if overlay in ('changes','timeline') else (cursor if not overlay and mode in pickers else None)
                 active_offset=overlay_offset if overlay else offset
                 lines=render(data,max(1,width-1),height,mode,paused,error,now=frozen if not error else None,case_id=selected,offset=active_offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=active_cursor,sort=sort,pins=pins,detail=detail,entity_type=entity_type,note=note,baseline=baseline,can_back=bool(back_stack));drawn=inputs
                 if overlay:
                     overlay_offset=lines.offset
-                    if overlay=='changes':overlay_cursor=lines.cursor
+                    if overlay in ('changes','timeline'):overlay_cursor=lines.cursor
                 else:
                     offset=lines.offset
                     if mode in pickers:cursor=lines.cursor
@@ -965,10 +997,10 @@ def main():
                         target=next((name for start,end,name in lines.tabs if start<=column<end),None)
                         if target:mode=target;offset=0;cursor=0;overlay=False
                         continue
-                    elif button==0 and click[4]==b'M' and prompt is None and (overlay=='changes' or (not overlay and mode in pickers)) and item_at(lines,row) is not None:
+                    elif button==0 and click[4]==b'M' and prompt is None and (overlay in ('changes','timeline') or (not overlay and mode in pickers)) and item_at(lines,row) is not None:
                         # A click selects the row; a click on the selected row acts like Enter.
                         hit=item_at(lines,row)
-                        if overlay=='changes':
+                        if overlay in ('changes','timeline'):
                             if hit!=overlay_cursor:overlay_cursor=hit;continue
                         elif hit!=cursor:cursor=hit;continue
                         key=b'\r'
@@ -989,11 +1021,21 @@ def main():
                 if key==b'C' and not error:baseline=data;overlay_offset=0;overlay_cursor=0;toast='baseline taken';toast_until=time.monotonic()+3;previous=None
                 if key==b'r':rotate=0 if rotate else max(3,args.rotate or 10);next_rotate=time.monotonic()+rotate;toast='rotate '+(f'{rotate}s' if rotate else 'off');toast_until=time.monotonic()+3
                 if overlay=='event' and key in (b'\r',b'\n',b'\x1b'):overlay=False;continue
+                if overlay=='event' and key==b'f':
+                    subject=str((detail or {}).get('subject','')).strip()
+                    if subject and subject!='--':push_back();query=subject[:48];mode='cases';cursor=0;offset=0;overlay=False
+                    else:toast='event has no subject to filter';toast_until=time.monotonic()+3
+                    continue
+                if overlay=='event' and key==b'o':
+                    naming=event_naming_cases(data,detail or {})
+                    if naming:push_back();selected=naming[0]['id'];mode='chain';offset=0;overlay=False
+                    else:toast='no loaded case names this subject';toast_until=time.monotonic()+3
+                    continue
                 if key==b'\x1b' and overlay:overlay=False;continue
                 if key==b'\x1b':query='';severity=None
                 if key in (b'\x7f',b'\x08') and not overlay and back_stack:
                     mode,cursor,offset,query,severity,entity_type,sort,selected=back_stack.pop();continue
-                if key==b'T':overlay=False if overlay=='timeline' else 'timeline';overlay_offset=0
+                if key==b'T':overlay=False if overlay=='timeline' else 'timeline';overlay_offset=0;overlay_cursor=0
                 if key==b'x' and mode=='cases' and not overlay and lines.picked:
                     pins.symmetric_difference_update({lines.picked});toast=('pinned ' if lines.picked in pins else 'unpinned ')+str(lines.picked)[:12];toast_until=time.monotonic()+3
                     # Keep the selection on the case that just moved.
@@ -1003,6 +1045,7 @@ def main():
                     value=None
                     if overlay=='event' and isinstance(detail,dict):value=detail.get('subject')
                     elif overlay=='changes' and isinstance(lines.picked,dict):value=lines.picked.get('case') or lines.picked.get('entity')
+                    elif overlay=='timeline':value=lines.picked
                     elif not overlay:
                         if mode=='events' and isinstance(lines.picked,dict):value=lines.picked.get('subject')
                         elif mode in ('cases','entities','chain'):value=lines.picked
@@ -1027,6 +1070,7 @@ def main():
                         else:
                             target={'COLLECTOR':'sources','AUDIT LOSS':'sources','RESPONSE':'responses','WORKER':'responses','REVIEW':'review','MODEL':'queue','STORAGE':'both','POLICY':'both'}.get(row.get('tag'))
                             if target:push_back();mode=target;cursor=0;offset=0;overlay=False
+                    elif overlay=='timeline':push_back();selected=lines.picked;mode='chain';offset=0;overlay=False
                     elif not overlay:
                         if mode=='events':detail=lines.picked;overlay='event';overlay_offset=0
                         elif mode=='cases':push_back();selected=lines.picked;mode='chain';offset=0
@@ -1036,9 +1080,19 @@ def main():
                             else:toast='no linked case in loaded snapshot';toast_until=time.monotonic()+3
                 if action in ('next','previous'):mode=modes[(modes.index(mode)+(1 if action=='next' else -1))%len(modes)];offset=0;cursor=0;overlay=False
                 if mode=='chain' and not selected:selected=latest()
+                if overlay=='timeline' and key in (b'n',b'p') and lines.items:
+                    overlay_cursor=(overlay_cursor+(1 if key==b'n' else -1))%lines.items;overlay_offset=0
                 if not overlay and mode=='chain' and key in (b'n',b'p'):
                     ids=[c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)]
                     if ids:selected=ids[((ids.index(selected) if selected in ids else 0)+(1 if key==b'n' else -1))%len(ids)];offset=0
+                if not overlay and mode=='chain' and key==b'R':
+                    from entities_view import related
+                    current_case=find_case(data,selected)
+                    linked=related(data,current_case) if current_case else []
+                    if linked:
+                        push_back();selected=linked[0][0]['id'];offset=0
+                        if len(linked)>1:toast=f'opened 1 of {len(linked)} related cases';toast_until=time.monotonic()+3
+                    else:toast='no related cases loaded';toast_until=time.monotonic()+3
                 page=max(3,height-12)
                 if action in MOVES:
                     if overlay=='changes':

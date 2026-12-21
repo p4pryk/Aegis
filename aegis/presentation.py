@@ -7,6 +7,22 @@ STATES['review_closed']='Review completed — no action implied'
 EVENTS={'application_event':'Application-reported activity; source identity does not prove the reported outcome.','application_signal':'Application security signal; correlating request/session context before review.','identity_change':'Account/group attributes changed; correlating the audited actor.','security_file_change':'Identity or permission file changed; contents are not collected.','persistence_change':'Persistence-related file changed; correlating the actor and application session.','app_persistence_job':'Application persistence operation recorded.','sql_auth_bypass':'SQL authentication bypass observed; collecting the subsequent application activity.','app_login':'Application authentication outcome recorded.','app_account_job':'Application account job completed; correlating independent kernel audit.','account_created':'Local account created; correlating evidence before any response.','process_exec':'Process execution recorded.','ssh_session_open':'SSH session opened and linked to its audit identity.','ssh_auth_failure':'SSH authentication failed. This alone does not authorize blocking.','ssh_login_success':'SSH authentication succeeded.','ssh_activity':'SSH connection or session event.','sudo_command':'Sudo command recorded and linked to the audit session.','sudo_auth_failure':'Sudo authentication failed. This alone does not authorize a response.','su_session_open':'User switch recorded and linked to the audit session.','su_auth_failure':'User-switch authentication failed. This alone does not authorize a response.','http_request':'HTTP request recorded; AEGIS links its request ID to application telemetry when available.','http_sqli_signature':'HTTP request matched an SQL-injection signature; success is unconfirmed.','service_event':'System service state or log event recorded.','sqli_signature':'SQL injection signature observed. Successful exploitation is not established.','http_allowed':'HTTP request accepted.','account_resolution_failed':'Account identity could not be resolved; response withheld.'}
 
 EVENTS['http_attack_signature']='HTTP request matched a traversal or sensitive-file probe; access is unconfirmed.'
+EVENTS.update({
+    'system_auth_failure':'System authentication or privilege request failed; this alone does not authorize a response.',
+    'system_auth_success':'System authentication succeeded; log text alone does not establish kernel session identity.',
+    'system_authorization_denied':'Polkit authorization denied; context and intent require review.',
+    'system_identity':'System log reports account or group management; corroboration is required.',
+    'system_privilege':'Sudo command reported in system log; command arguments are omitted.',
+    'system_schedule':'Scheduled task activity reported in system log; task arguments are omitted.',
+    'system_service':'System service or timer state transition reported.',
+    'system_session':'PAM session transition reported in system log.',
+    'system_access_denied':'Mandatory access-control denial (AppArmor/SELinux) reported; a denial does not prove compromise.',
+    'system_resource_failure':'Kernel memory exhaustion or OOM termination reported.',
+    'system_process_fault':'Kernel process fault reported; cause is unconfirmed.',
+    'system_sensor_failure':'Audit service reports a collection or availability problem.',
+    'system_kernel_security':'Kernel integrity or security configuration warning reported; compromise is unconfirmed.',
+    'system_warning':'Service warning or error reported; cause requires application-specific telemetry.',
+})
 
 def decode(value,fallback):
     try:return json.loads(value) if isinstance(value,str) else value or fallback
@@ -18,8 +34,10 @@ def badge(level,label=None):
 
 def event_display(event):
     kind=event.get('kind','unknown')
-    level='warning' if kind in ('application_signal','identity_change','security_file_change','ssh_auth_failure','sudo_auth_failure','su_auth_failure','sqli_signature','http_sqli_signature','http_attack_signature','sql_auth_bypass','app_account_job','persistence_change','app_persistence_job') else 'critical' if kind=='account_resolution_failed' else 'neutral'
-    return {**badge(level,'SENSOR ERROR' if kind=='account_resolution_failed' else None),'message':EVENTS.get(kind,'Event recorded: '+str(kind))}
+    level=('critical' if kind in ('account_resolution_failed','system_sensor_failure')
+           else 'warning' if kind in ('application_signal','identity_change','security_file_change','ssh_auth_failure','sudo_auth_failure','su_auth_failure','sqli_signature','http_sqli_signature','http_attack_signature','sql_auth_bypass','app_account_job','persistence_change','app_persistence_job','system_auth_failure','system_authorization_denied','system_identity','system_schedule','system_access_denied','system_kernel_security','system_resource_failure','system_process_fault','system_warning')
+           else 'neutral')
+    return {**badge(level,'SENSOR ERROR' if kind in ('account_resolution_failed','system_sensor_failure') else None),'message':EVENTS.get(kind,'Event recorded: '+str(kind))}
 
 def action_display(result):
     action=result.get('action',{});kind=action.get('action');target=action.get('ip') or action.get('user') or action.get('path') or ''

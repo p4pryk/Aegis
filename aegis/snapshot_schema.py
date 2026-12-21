@@ -11,20 +11,20 @@ import math
 NUMBERS = {'time', 'pid', 'rejections', 'analysis_window', 'queue_window', 'lost', 'dropped_events', 'backpressure_count', 'dropped', 'stream_gaps', 'stream_reviewed',
            'records_per_second', 'journal_queue_depth', 'response_pending', 'pending', 'hourly_calls', 'cap', 'reserve', 'total', 'last_event', 'version', 'position',
            'attempts', 'read', 'parsed', 'unrecognized', 'duplicates', 'stale', 'invalid', 'gaps', 'part', 'actions', 'collecting', 'awaiting_analysis', 'confidence',
-           'event_time', 'io_error_pending', 'audit_parse_reviewed', 'stream_recovered', 'minimum_confidence', 'failure_count', 'distinct_accounts'}
+           'event_time', 'io_error_pending', 'audit_parse_reviewed', 'stream_recovered', 'minimum_confidence', 'failure_count', 'distinct_accounts', 'unique_events'}
 NUMBER_SUFFIXES = ('_ms', '_seconds', '_at', '_bytes', '_count', '_errors', '_gaps', '_depth')
 DICTS = {'correlation_overload', 'heartbeat', 'sensor_health', 'storage_health', 'response_worker', 'model_health', 'latest_timing', 'queue_counts', 'audit', 'journal', 'journal_context',
-         'audit_spool', 'system_log_coverage', 'coverage_check', 'journal_counts', 'paths', 'details', 'policy', 'continuation', 'audited_inode', 'action', 'result'}
+         'audit_spool', 'system_log_coverage', 'coverage_check', 'journal_counts', 'paths', 'details', 'policy', 'continuation', 'history_context', 'event_counts', 'audited_inode', 'action', 'result'}
 ROWS = {'cases', 'observations', 'responses', 'response_steps', 'review_cases', 'queue_rows', 'metrics', 'sources', 'application_coverage', 'events', 'edges', 'signals'}
-LISTS = {'categories', 'allowed_actions', 'web_signals'}
+LISTS = {'categories', 'allowed_actions', 'web_signals', 'parts'}
 ENCODED = {'evidence_json': dict, 'analysis_json': dict, 'result_json': list, 'action_json': dict, 'review_details': dict}
 REQUIRED = {'cases': ('id',), 'review_cases': ('id',), 'queue_rows': ('id',), 'sources': ('name', 'status'), 'events': ('event_id', 'event_time', 'kind'), 'edges': ('from', 'to'), 'application_coverage': ('application', 'name', 'format', 'path'), 'rows': ('name', 'status')}
 DEFAULTS = {'cases': {'kind': 'unknown', 'subject': '--', 'status': 'unknown', 'updated_at': 0}, 'review_cases': {'kind': 'unknown', 'subject': '--', 'status': 'unknown', 'updated_at': 0},
             'observations': {'time': 0, 'source': '--', 'kind': 'unknown', 'subject': '--', 'description': ''}, 'events': {'subject': '--', 'details': {}},
             'queue_rows': {'kind': 'unknown', 'subject': '--', 'reason': 'UNKNOWN', 'boot_id': '', 'part': None, 'version': 0},
             'rows': {'evidence': '', 'next_step': ''}}
-BOOLEANS = {'pressure', 'eligible', 'verified', 'undo_available', 'attack', 'queue_available', 'response_steps_more', 'review_more', 'response_history_more'}
-MOMENTS = {'time', 'event_time', 'last_event'}
+BOOLEANS = {'pressure', 'eligible', 'verified', 'undo_available', 'attack', 'queue_available', 'response_steps_more', 'review_more', 'response_history_more', 'earlier_parts_omitted'}
+MOMENTS = {'time', 'event_time', 'last_event', 'first_event'}
 DEPTH = 8
 
 
@@ -44,6 +44,9 @@ def scalar(key, value, parent=''):
     if key in MOMENTS or key.endswith('_at'):
         # A moment outside the representable range cannot be shown as a time.
         if is_number(value) and 0 <= value < 4e9: return value
+        raise KeyError(key)
+    if parent == 'event_counts':
+        if is_number(value): return value
         raise KeyError(key)
     if numeric(key) or parent == 'details' and is_number(value):
         if is_number(value): return value

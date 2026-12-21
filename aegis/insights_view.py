@@ -10,10 +10,11 @@ STAGES = (('collection_ms', 'collect', 'accent'), ('model_queue_ms', 'model queu
 COLUMN = ' ▁▂▃▄▅▆▇█'
 # Coarse grouping of recorded event kinds; a label for orientation, not an attribution.
 TACTICS = (('Initial access', ('http_sqli_signature', 'sqli_signature', 'http_attack_signature', 'sql_auth_bypass')),
-           ('Credential access', ('ssh_auth_failure', 'sudo_auth_failure', 'su_auth_failure')),
+           ('Credential access', ('ssh_auth_failure', 'sudo_auth_failure', 'su_auth_failure', 'system_auth_failure')),
            ('Execution', ('process_exec', 'application_signal')),
-           ('Persistence', ('account_created', 'persistence_change', 'app_persistence_job', 'app_account_job')),
-           ('Privilege change', ('identity_change', 'security_file_change', 'sudo_command', 'su_session_open')))
+           ('Persistence', ('account_created', 'persistence_change', 'app_persistence_job', 'app_account_job', 'system_schedule')),
+           ('Privilege change', ('identity_change', 'security_file_change', 'sudo_command', 'su_session_open', 'system_identity', 'system_privilege', 'system_authorization_denied')),
+           ('System & integrity', ('system_access_denied', 'system_kernel_security', 'system_sensor_failure', 'system_resource_failure', 'system_process_fault')))
 
 
 def tactics(data):
@@ -26,7 +27,10 @@ def tactics(data):
         for event in evidence.get('events', []) if isinstance(evidence, dict) else []:
             if isinstance(event, dict): seen[('e', event.get('event_id', id(event)))] = event.get('kind')
     counts = collections.Counter(seen.values())
-    return [(label, sum(counts[k] for k in kinds), 'warning' if any(counts[k] and event_display({'kind': k})['level'] == 'warning' for k in kinds) else 'accent') for label, kinds in TACTICS]
+    def tone(kinds):
+        levels = {event_display({'kind': k})['level'] for k in kinds if counts[k]}
+        return 'critical' if 'critical' in levels else 'warning' if 'warning' in levels else 'accent'
+    return [(label, sum(counts[k] for k in kinds), tone(kinds)) for label, kinds in TACTICS]
 
 
 def span(data, now, limit=600):

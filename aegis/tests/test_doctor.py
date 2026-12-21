@@ -69,3 +69,21 @@ class Doctor(unittest.TestCase):
         model=json.loads(self.model.read_text());model['database_path']='/var/lib/custom-aegis/incidents.db';self.model.write_text(json.dumps(model))
         check=next(c for c in self.run_doctor()['checks'] if c['name']=='Model configuration')
         self.assertEqual(check['status'],'OK')
+
+    def test_response_worker_storage_overload_and_audit_spool_checks(self):
+        self.put('response_worker',{'time':self.now,'status':'online'})
+        self.put('storage_health',{'pressure':False})
+        ok=self.run_doctor();self.assertTrue(ok['healthy'])
+        statuses={c['name']:c['status'] for c in ok['checks']}
+        self.assertEqual(statuses['Response worker'],'OK');self.assertEqual(statuses['Storage'],'OK')
+        self.put('response_worker',{'time':self.now,'status':'stopped'})
+        self.put('storage_health',{'pressure':True})
+        self.put('correlation_overload',{'time':self.now})
+        self.put('sensor_health',{'time':self.now,'sources':[{'name':'Kernel audit','status':'LIVE'}],'audit_spool':{'dropped':3,'stream_gaps':1,'stream_gaps_reviewed':0}})
+        bad=self.run_doctor();self.assertFalse(bad['healthy'])
+        by_name={c['name']:c for c in bad['checks']}
+        self.assertEqual(by_name['Response worker']['status'],'WARN')
+        self.assertEqual(by_name['Storage']['status'],'WARN')
+        self.assertEqual(by_name['Case enrollment']['status'],'WARN')
+        self.assertEqual(by_name['Collector']['status'],'WARN')
+        self.assertIn('Kernel audit: GAP',by_name['Collector']['detail'])

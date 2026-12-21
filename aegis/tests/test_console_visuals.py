@@ -607,4 +607,147 @@ class ConsoleVisuals(unittest.TestCase):
             if slave>=0:os.close(slave)
             os.close(master)
 
+    def test_system_event_kinds_presentation_and_tactics(self):
+        import presentation
+        expected_levels={
+            'system_sensor_failure':'critical',
+            'system_auth_failure':'warning','system_authorization_denied':'warning','system_identity':'warning',
+            'system_schedule':'warning','system_access_denied':'warning','system_kernel_security':'warning',
+            'system_resource_failure':'warning','system_process_fault':'warning','system_warning':'warning',
+            'system_auth_success':'neutral','system_privilege':'neutral','system_service':'neutral','system_session':'neutral',
+        }
+        for kind,level in expected_levels.items():
+            shown=presentation.event_display({'kind':kind,'subject':'sshd.service','description':'recorded note'})
+            self.assertEqual(shown['level'],level,kind)
+            self.assertNotIn(kind+' on',shown['message'],kind)
+        obs=[{'kind':'system_sensor_failure','subject':'journald','time':NOW-5},{'kind':'system_kernel_security','subject':'kernel','time':NOW-4},{'kind':'system_schedule','subject':'cron','time':NOW-3}]
+        groups={label:(count,tone) for label,count,tone in insights_view.tactics({'observations':obs})}
+        self.assertEqual(groups['System & integrity'],(2,'critical'))
+        self.assertEqual(groups['Persistence'],(1,'warning'))
+        self.assertEqual(sum(count for count,_ in groups.values()),len(obs))
+
+    def test_snapshot_schema_history_context_and_entities_filtering(self):
+        import snapshot_schema
+        ev={'events':[{'event_id':'e1','event_time':NOW-10,'kind':'system_identity','subject':'svcops','details':{'account':'svcops','unit':'backup.service'}}],
+            'edges':[],'signals':[],'history_context':{'parts':['p1','p2'],'unique_events':9,'first_event':NOW-500,'last_event':NOW-100,'event_counts':{'ssh_failed':6,'bad':'drop'},'earlier_parts_omitted':True,'unknown_nested':{'a':1}}}
+        raw={'cases':[{'id':'c-hist','kind':'host_change','status':'insufficient_evidence','updated_at':NOW-5,'evidence_json':json.dumps(ev),'analysis_json':'{}','result_json':'[]'}]}
+        clean=snapshot_schema.normalize(raw)
+        kept=json.loads(clean['cases'][0]['evidence_json'])['history_context']
+        self.assertEqual(kept['parts'],['p1','p2']);self.assertEqual(kept['unique_events'],9);self.assertTrue(kept['earlier_parts_omitted'])
+        self.assertEqual(kept['event_counts'],{'ssh_failed':6});self.assertNotIn('unknown_nested',kept)
+        rows={(r['type'],r['value']):r for r in entities_view.extract(clean)}
+        self.assertIn(('account','svcops'),rows);self.assertIn(('service','backup.service'),rows)
+        # Non-.service unit values are not misclassified as services.
+        ev_non={'events':[{'event_id':'e2','event_time':NOW-5,'kind':'system_service','subject':'cron','details':{'unit':'user-1000.slice'}}]}
+        rows_non={(r['type'],r['value']) for r in entities_view.extract({'cases':[{'id':'c-non','evidence_json':json.dumps(ev_non)}]})}
+        self.assertNotIn(('service','user-1000.slice'),rows_non)
+        # Entities text & severity filtering plus honest empty-filter message.
+        narrowed_ent=entities_view.lines(self.data,120,NOW,query='198.51.100.23',severity='warning')
+        self.assertTrue(narrowed_ent.entities);self.assertLess(len(narrowed_ent.entities),narrowed_ent.total)
+        self.assertTrue(all('198.51.100.23' in r['value'] for r in narrowed_ent.entities))
+        empty_ent=entities_view.lines(self.data,120,NOW,query='no-such-entity-xyz')
+        self.assertEqual(empty_ent.entities,[]);self.assertIn('No entities match the active filter','\n'.join(empty_ent))
+
+    def test_export_cases_cli_report_review_case_and_filter_flags(self):
+        import copy,csv,io
+        # Markdown report finds a case that only exists in review_cases and includes operational state metrics.
+        extra=copy.deepcopy(self.data);review_only=copy.deepcopy(extra['cases'][0]);review_only['id']='review-only-999';review_only['status']='review_required'
+        extra['review_cases']=[review_only]
+        md=report_export.markdown(extra,NOW,case_id='review-only-999')
+        self.assertIn('review-only-999',md);self.assertIn('| Storage |',md);self.assertIn('| Analysis queue |',md);self.assertIn('| Items requiring review |',md);self.assertIn('stream gaps',md)
+        # cases_csv neutralizes formulas and redacts 32+ hex tokens in summary/subject while keeping IDs intact.
+        crafted={'cases':[{'id':'=bad-id','kind':'host_change','status':'review_required','subject':'+evil '+('a'*32),'updated_at':NOW-5,
+                           'evidence_json':json.dumps({'events':[],'edges':[],'signals':[{'kind':'ssh_success_after_failures','failure_count':6}]}),
+                           'analysis_json':json.dumps({'summary':'@cmd token '+('b'*36),'language':'en'}),
+                           'result_json':json.dumps([{'action':'block_ip','status':'executed','result':{'verified':True}}])}]}
+        parsed=list(csv.reader(io.StringIO(report_export.cases_csv(crafted))))
+        self.assertEqual(parsed[1][0],"'=bad-id");self.assertTrue(parsed[1][6].startswith("'+evil "));self.assertNotIn('a'*32,parsed[1][6])
+        self.assertTrue(parsed[1][11].startswith("'@cmd "));self.assertNotIn('b'*36,parsed[1][11]);self.assertEqual(parsed[1][9],'ssh_success_after_failures');self.assertEqual(parsed[1][10],'1')
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            out_cases=pathlib.Path(folder)/'cases.csv';out_ent=pathlib.Path(folder)/'entities.csv'
+            r1=subprocess.run([sys.executable,script,'--demo','--export-cases',str(out_cases),'--filter','198.51.100.23','--severity','warning'],capture_output=True,text=True)
+            self.assertEqual(r1.returncode,0);self.assertEqual(out_cases.stat().st_mode&0o777,0o600)
+            case_rows=list(csv.reader(io.StringIO(out_cases.read_text())))
+            self.assertGreaterEqual(len(case_rows),2);self.assertLess(len(case_rows)-1,len(self.data['cases']))
+            r2=subprocess.run([sys.executable,script,'--demo','--export-entities',str(out_ent),'--filter',demo_data.ATTACKER],capture_output=True,text=True)
+            self.assertEqual(r2.returncode,0);ent_rows=list(csv.reader(io.StringIO(out_ent.read_text())))
+            self.assertEqual(len(ent_rows),2);self.assertEqual(ent_rows[1][1],demo_data.ATTACKER)
+            no_cases=subprocess.check_output([sys.executable,script,'--demo','--snapshot','--view','cases','--filter','no-such-case-xyz','--width','110','--height','30'],text=True)
+            self.assertIn('No cases match the active filter',no_cases)
+            no_events=subprocess.check_output([sys.executable,script,'--demo','--snapshot','--view','events','--filter','no-such-event-xyz','--width','110','--height','30'],text=True)
+            self.assertIn('No events match the active filter',no_events)
+            ent_snap=subprocess.check_output([sys.executable,script,'--demo','--snapshot','--entities','--filter',demo_data.ATTACKER,'--width','120'],text=True)
+            self.assertIn(demo_data.ATTACKER,ent_snap);self.assertNotIn('cron.service',ent_snap)
+
+    def test_timeline_selection_chain_related_hint_and_event_shortcuts(self):
+        import timeline_view
+        lanes,_=timeline_view.gather(self.data)
+        t0=console.render(self.data,124,40,'both',now=NOW,overlay='timeline',cursor=0)
+        t1=console.render(self.data,124,40,'both',now=NOW,overlay='timeline',cursor=1)
+        self.assertEqual(t0.picked,lanes[0]['case']['id']);self.assertEqual(t1.picked,lanes[1]['case']['id'])
+        self.assertIn('▶','\n'.join(t0));self.assertEqual(len(t0.spans),len(lanes))
+        self.assertEqual(console.item_at(t0,t0.origin+t0.spans[1][0]),1)
+        self.assertIn(('n/p','lane'),console.footer_keys(124,'timeline'))
+        # Chain shows Related count and R shortcut only when related cases exist.
+        ch_rel=console.render(self.data,124,40,'chain',now=NOW,case_id=lanes[0]['case']['id'])
+        self.assertIn('Related','\n'.join(ch_rel));self.assertIn(' R  related','\n'.join(ch_rel[-1:]))
+        solo={'cases':[lanes[0]['case']]}
+        ch_solo=console.render(solo,124,40,'chain',now=NOW,case_id=lanes[0]['case']['id'])
+        self.assertNotIn(' R  related','\n'.join(ch_solo[-1:]))
+        # Event detail shows f and o hints when loaded cases name its subject.
+        naming_event=next(e for e in console.ordered_events(self.data) if console.event_naming_cases(self.data,e))
+        ev_frame=console.render(self.data,124,40,'events',now=NOW,overlay='event',detail=naming_event)
+        ev_text='\n'.join(ev_frame)
+        self.assertIn('f filter cases',ev_text);self.assertIn('o open case',ev_text)
+
+    def test_live_pty_timeline_related_event_shortcuts_and_entities_filter(self):
+        import os,pty,re,select,time
+        ansi=re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]')
+        script=str(pathlib.Path(console.__file__))
+        master,slave=pty.openpty()
+        try:
+            proc=subprocess.Popen([sys.executable,script,'--demo','--width','118','--height','32'],stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+            os.close(slave);slave=-1
+            def drain(wait=0.35):
+                chunks=[];deadline=time.monotonic()+wait
+                while time.monotonic()<deadline:
+                    ready,_,_=select.select([master],[],[],max(0.02,deadline-time.monotonic()))
+                    if not ready:break
+                    try:data=os.read(master,65536)
+                    except OSError:break
+                    if not data:break
+                    chunks.append(data)
+                return b''.join(chunks)
+            def send(keys,wait=0.35):
+                os.write(master,keys);return drain(wait)
+            self.assertIn(b'DEFENSE AGENT',drain(0.6))
+            # Timeline: open with T -> next lane n -> copy y -> Enter opens Chain -> R jumps to related case -> Bksp back twice.
+            out=send(b'T');self.assertIn(b'TIMELINE',out);self.assertIn(b'CASE LANES',out)
+            out=send(b'ny');self.assertIn(b'\x1b]52;c;',out)
+            out=send(b'\r');self.assertIn(b'INCIDENT CHAIN',out);self.assertIn(b'Related',out)
+            out=send(b'R');self.assertIn(b'INCIDENT CHAIN',out)
+            out=send(b'\x7f\x7f')
+            # Events -> filter to 198.51 (always names cases) -> Enter -> f filters cases -> Bksp -> Enter -> o opens chain -> Bksp.
+            out=send(b'2');self.assertIn(b'EVENTS',out)
+            out=send(b'/198.51\r');self.assertIn(b'198.51.100.23',ansi.sub(b'',out))
+            out=send(b'\r');self.assertIn(b'EVENT',out);self.assertIn(b'o open case',out)
+            out=send(b'f');self.assertIn(b'ASSESSMENT / RESPONSE',out);self.assertIn(b'filter',out)
+            out=send(b'\x7f');self.assertIn(b'EVENTS',out)
+            out=send(b'\r');self.assertIn(b'EVENT',out)
+            out=send(b'o');self.assertIn(b'INCIDENT CHAIN',out)
+            out=send(b'\x7f\x1b')
+            # Entities -> / filter -> Esc clears -> q quits cleanly.
+            out=send(b'0');self.assertIn(b'ENTITIES',out)
+            out=send(b'/198.51\r');clean_ent=ansi.sub(b'',out);self.assertIn(b'198.51.100.23',clean_ent);self.assertIn(b'Shown',clean_ent)
+            send(b'\x1b');send(b'q',wait=0.4)
+            deadline=time.monotonic()+5
+            while proc.poll() is None and time.monotonic()<deadline:drain(0.1)
+            _,errors=proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode,0);self.assertEqual(errors,b'')
+        finally:
+            if 'proc' in locals() and proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+            if slave>=0:os.close(slave)
+            os.close(master)
+
 if __name__=='__main__':unittest.main()

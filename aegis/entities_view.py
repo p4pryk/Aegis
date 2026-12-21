@@ -10,7 +10,7 @@ from tui import GLYPHS, Line, bar, cells, decoded, fit, number, seg, stamp, wrap
 
 IPV4 = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
 RANK = {'neutral': 0, 'healthy': 0, 'defended': 1, 'warning': 2, 'critical': 3}
-ACCOUNT_FIELDS = ('user', 'actor', 'target_user', 'acct')
+ACCOUNT_FIELDS = ('user', 'actor', 'target_user', 'acct', 'account')
 TYPES = ('address', 'account', 'path', 'service', 'application')
 
 
@@ -35,6 +35,8 @@ def named(case):
         for field in ACCOUNT_FIELDS:
             if details.get(field): seen.add(('account', str(details[field])))
         if details.get('path'): seen.add(('path', str(details['path'])))
+        if isinstance(details.get('unit'), str) and details['unit'].endswith('.service'):
+            seen.add(('service', details['unit']))
         if details.get('application'): seen.add(('application', str(details['application'])))
         if not details.get('application'): seen.add(classify(event.get('subject', '')))
         for kind, value in seen:
@@ -51,13 +53,16 @@ def related(data, case):
     return sorted(out, key=lambda pair: (-len(pair[1]), -(pair[0].get('updated_at') or 0)))
 
 
-def csv_text(data):
+def csv_text(data, query='', severity=None):
     """Entity table as CSV. Cells that a spreadsheet would read as a formula are neutralised."""
     import csv, datetime, io
     guard = lambda value: "'"+value if str(value)[:1] in ('=', '+', '-', '@', '\t', '\r') else str(value)
+    allowed = {'warning': ('warning', 'critical'), 'critical': ('critical',)}.get(severity)
+    needle = str(query).strip().lower()
+    rows = [r for r in extract(data) if (not allowed or r['level'] in allowed) and (not needle or needle in r['value'].lower() or needle in r['type'].lower())]
     stream = io.StringIO(); writer = csv.writer(stream, lineterminator='\n')
     writer.writerow(('type', 'entity', 'observations', 'cases', 'worst_level', 'last_seen_utc'))
-    for row in extract(data):
+    for row in rows:
         last = datetime.datetime.fromtimestamp(row['last'], datetime.timezone.utc).isoformat(timespec='seconds') if row['last'] else ''
         writer.writerow((row['type'], guard(row['value'].replace('\n', ' ')), row['events'], row['cases'], row['level'], last))
     return stream.getvalue()
@@ -86,10 +91,13 @@ def extract(data):
     return sorted(rows, key=lambda r: (-RANK[r['level']], -r['cases'], -r['events'], r['type'], r['value']))
 
 
-def lines(data, width, now, cursor=None, kind=None):
+def lines(data, width, now, cursor=None, kind=None, query='', severity=None):
     """Table rows plus ``spans``: the row index of every selectable entity."""
-    rows = [r for r in extract(data) if not kind or r['type'] == kind]
-    out = Rows(); out.entities = rows
+    all_rows = extract(data)
+    allowed = {'warning': ('warning', 'critical'), 'critical': ('critical',)}.get(severity)
+    needle = str(query).strip().lower()
+    rows = [r for r in all_rows if (not kind or r['type'] == kind) and (not allowed or r['level'] in allowed) and (not needle or needle in r['value'].lower() or needle in r['type'].lower())]
+    out = Rows(); out.entities = rows; out.total = len(all_rows)
     value_width = max(16, width-67); top = max((r['events'] for r in rows), default=0)
     out.append(seg([('    '+'TYPE'.ljust(13)+'ENTITY'.ljust(value_width+1)+'OBSERVED'.ljust(20)+'CASES'.ljust(7)+'WORST'.ljust(12)+'LAST SEEN', 'dim')], width))
     for index, row in enumerate(rows):
@@ -101,7 +109,9 @@ def lines(data, width, now, cursor=None, kind=None):
                        [(' '+number(row['events']).rjust(5)+'  ', 'neutral'), (str(row['cases']).ljust(7), 'strong' if row['cases'] else 'dim'),
                         ({'neutral': 'info', 'warning': 'suspicious', 'critical': 'error', 'defended': 'defended', 'healthy': 'info'}[level].ljust(12), tone),
                         (stamp(row['last']) if row['last'] else '--', 'dim')], width, level))
-    if not rows: out += wrap_parts([('No entities in the loaded snapshot.', 'dim')], width)
+    if not rows:
+        empty = 'No entities match the active filter (Esc clears).' if all_rows and (kind or needle or severity) else 'No entities in the loaded snapshot.'
+        out += wrap_parts([(empty, 'dim')], width)
     out.append(Line(' '*width))
     out += wrap_parts([('Built from the loaded observations and case evidence only. OBSERVED counts loaded observations; CASES counts loaded cases whose evidence names the entity. '
                         'A shared address or account is context, not proof of one actor, and never authorizes a response.', 'dim')], width)

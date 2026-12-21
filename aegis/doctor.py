@@ -41,7 +41,7 @@ def diagnose(config_path,model_path,database_path,now=None):
         uri=pathlib.Path(database_path).resolve().as_uri()+'?mode=ro'
         with sqlite3.connect(uri,uri=True,timeout=2) as db:
             db.execute('PRAGMA query_only=ON')
-            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health')")}
+            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload')")}
         now=time.time() if now is None else now
         heartbeat=states.get('heartbeat',{});stamp=heartbeat.get('time',0)
         if type(stamp) not in (int,float) or not 0<=now-stamp<15:
@@ -61,12 +61,28 @@ def diagnose(config_path,model_path,database_path,now=None):
                     if name=='Kernel audit':audit=status
                     if status not in ('LIVE','QUIET','DISABLED') or name=='Kernel audit' and status=='DISABLED':unhealthy.append(name+': '+status)
                 if audit is None:raise ValueError('missing audit')
+                spool=health.get('audit_spool',{})
+                if isinstance(spool,dict) and (spool.get('dropped',0) or monitoring.audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending')):
+                    if 'Kernel audit: GAP' not in unhealthy:unhealthy.append('Kernel audit: GAP')
                 if unhealthy:add('Collector','WARN','Review source health: '+', '.join(unhealthy)+'.')
                 else:add('Collector','OK','Enabled collectors report LIVE or QUIET. QUIET does not prove logs are emitted.')
         model=states.get('model_health',{});model_stamp=model.get('time',0);status=model.get('status')
         allowed=('ANALYZING','IDLE','WAITING FOR MODEL','BUDGET EXHAUSTED','RESPONSE BUDGET RESERVED','MODEL UNAVAILABLE','CLOCK SKEW')
         if type(model_stamp) in (int,float) and 0<=now-model_stamp<45 and status in allowed:add('Model worker','OK' if status in ('ANALYZING','IDLE') else 'WARN',status+'.')
         else:add('Model worker','UNKNOWN','Current worker state unavailable.')
+        if 'response_worker' in states:
+            worker=states.get('response_worker');wtime=worker.get('time',0) if isinstance(worker,dict) else None
+            if isinstance(worker,dict) and type(wtime) in (int,float) and 0<=now-wtime<40 and worker.get('status')!='stopped':
+                add('Response worker','OK','Response worker reporting.')
+            else:
+                add('Response worker','WARN','Response worker stopped or heartbeat stale.')
+        if 'storage_health' in states:
+            storage=states.get('storage_health')
+            if isinstance(storage,dict) and isinstance(storage.get('pressure'),bool):
+                add('Storage','WARN' if storage['pressure'] else 'OK','Database or disk headroom is low; inspect storage health.' if storage['pressure'] else 'Within configured retention and disk headroom.')
+            else:add('Storage','UNKNOWN','Storage health state invalid.')
+        if states.get('correlation_overload'):
+            add('Case enrollment','WARN','Historical case enrollment refusal recorded; inspect queue and retention.')
     except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
         add('Collector','UNKNOWN','Incident database or source status unavailable.')
         add('Model worker','UNKNOWN','Current worker state unavailable.')

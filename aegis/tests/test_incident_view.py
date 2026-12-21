@@ -43,3 +43,33 @@ class IncidentView(unittest.TestCase):
     def test_unavailable_selection_does_not_silently_show_another_case(self):
         text='\n'.join(console.chain_lines({'cases':[self.case()]},90,'missing'))
         self.assertIn('not available',text);self.assertNotIn('Group attributes',text)
+
+    def test_all_correlation_signals_and_history_context_are_rendered(self):
+        case=self.case()
+        evidence=json.loads(case['evidence_json'])
+        evidence['events'].append({'event_id':'sys1','event_time':25,'kind':'system_identity','subject':'svcops','details':{'account':'svcops','unit':'backup.service'}})
+        evidence['signals']=[
+            {'kind':'possible_ssh_password_spray','distinct_accounts':7},
+            {'kind':'ssh_success_after_failures','failure_count':8},
+            {'kind':'reported_ssh_success_after_failures','failure_count':6},
+            {'kind':'reported_app_success_after_failures','failure_count':5},
+            {'kind':'ssh_success_after_failures','failure_count':2},
+            {'kind':'possible_ssh_password_spray','distinct_accounts':True},
+        ]
+        evidence['history_context']={'parts':['part-1','part-2'],'unique_events':9,'first_event':100,'last_event':200,'event_counts':{'ssh_failed':6,'system_identity':3},'earlier_parts_omitted':True}
+        case['evidence_json']=json.dumps(evidence)
+        rows=timeline(case);text='\n'.join(t for t,_ in rows)
+        for needle in (
+            'Possible SSH password spraying: 7 accounts in 120s; investigate.',
+            'SSH login after 8 failed attempts from the same IP within 300s; investigate.',
+            'File reports SSH login after 6 failures for the same account and IP; verify the source.',
+            'Application reports success after at least 5 failures for the same account and IP; verify the source.',
+            'EARLIER PARTS CONTEXT: 9 unique events across 2 prior part(s)',
+            'older parts omitted',
+            'Historical context only; not causal or actionable.',
+            'account=svcops',
+            'unit=backup.service',
+        ):
+            self.assertIn(needle,text)
+        self.assertNotIn('2 failed attempts',text)
+        self.assertNotIn('True accounts',text)

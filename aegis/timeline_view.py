@@ -36,24 +36,29 @@ def duration(seconds):
     return f'{seconds//3600}h {seconds % 3600//60:02d}m'
 
 
-def lines(data, width, now=None):
-    lanes, merged = gather(data); out = []
+def lines(data, width, now=None, cursor=None):
+    from entities_view import Rows
+    lanes, merged = gather(data); out = Rows(); out.items = []
     if not merged:
-        return wrap_parts([('No case evidence with a recorded time in the loaded snapshot.', 'dim')], width)
-    start, end = merged[0][0], merged[-1][0]; label = min(30, max(14, width//4)); room = max(8, width-label-10)
+        out += wrap_parts([('No case evidence with a recorded time in the loaded snapshot.', 'dim')], width)
+        return out
+    lead = 2 if cursor is not None else 0
+    start, end = merged[0][0], merged[-1][0]; label = min(30, max(14, width//4)); room = max(8, width-label-10-lead)
     out += wrap_parts([('▍', 'accent'), ('CASE LANES', 'heading'), (' — each mark is one or more recorded evidence events · span '+duration(end-start), 'dim')], width)
-    for lane in lanes:
-        level = lane['view']['level']; tone = level if level != 'neutral' else 'accent'
+    for index, lane in enumerate(lanes):
+        level = lane['view']['level']; tone = level if level != 'neutral' else 'accent'; picked = cursor is not None and index == cursor
         cells = [0]*room
         for when, _, _ in lane['events']:
             cells[min(room-1, int((when-start)/(end-start)*(room-1)) if end > start else 0)] += 1
         first = next(n for n, count in enumerate(cells) if count); last = max(n for n, count in enumerate(cells) if count)
-        row = [pill(lane['tag'], level), (' '+fit(lane['view']['kind_label'], label)+' ', 'strong' if level != 'neutral' else 'neutral')]
+        prefix = ([('▶ ', 'accent-b')] if picked else [('  ', 'neutral')]) if cursor is not None else []
+        row = prefix+[pill(lane['tag'], level), (' '+fit(lane['view']['kind_label'], label)+' ', 'strong' if picked or level != 'neutral' else 'neutral')]
         for n, count in enumerate(cells):
             row.append(('●' if count == 1 else '█', tone+'-b' if tone != 'accent' else 'accent') if count else ('─', tone) if first < n < last else ('·', 'track'))
         row.append((' '+str(len(lane['events'])).rjust(3), 'dim'))
+        out.spans.append((len(out), len(out)+1)); out.items.append(lane['case'].get('id'))
         out.append(seg(row, width, level))
-    axis = ' '*(label+len(lanes[0]['tag'])+4); right = stamp(end)
+    axis = ' '*(label+len(lanes[0]['tag'])+4+lead); right = stamp(end)
     out.append(seg([(axis+stamp(start), 'dim'), (' '*max(1, room-8-len(right)), 'neutral'), (right, 'dim')], width))
     out.append(Line(' '*width))
     out += wrap_parts([('▍', 'accent'), ('RECORDED ORDER', 'heading'), (' — all case evidence, oldest first', 'dim')], width)
