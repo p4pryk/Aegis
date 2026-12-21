@@ -439,6 +439,172 @@ class ConsoleVisuals(unittest.TestCase):
         self.assertEqual(console.split_keys(b'\x1b[<65;10;10M\x1b[<0;3;4m\x1bOA\x1b'),[b'\x1b[<65;10;10M',b'\x1b[<0;3;4m',b'\x1bOA',b'\x1b'])
         self.assertEqual(console.split_keys('aż€😀\r'.encode()),['a'.encode(),'ż'.encode(),'€'.encode(),'😀'.encode(),b'\r'])
         self.assertEqual(console.split_keys(b''),[]);self.assertEqual(console.split_keys(b'\x1b['),[b'\x1b['])
-        for key in console.split_keys(b'\x1b[B\x1bOB\t\x1b[Z'):self.assertIn(key,console.KEYMAP)
+        for key in console.split_keys(b'\x1b[B\x1bOB\t\x1b[Z\x1bOH\x1bOF\x1b[1~\x1b[4~'):self.assertIn(key,console.KEYMAP)
+
+    def test_write_private_is_atomic_enforces_0600_and_refuses_symlinks(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            target=pathlib.Path(folder)/'state.json';target.write_text('old');os.chmod(target,0o644)
+            console.write_private(target,'{"ok":true}',quiet=True)
+            self.assertEqual(target.read_text(),'{"ok":true}')
+            self.assertEqual(target.stat().st_mode&0o777,0o600)
+            self.assertEqual(list(pathlib.Path(folder).iterdir()),[target])
+            victim=pathlib.Path(folder)/'victim.txt';victim.write_text('keep')
+            link=pathlib.Path(folder)/'link.json';link.symlink_to(victim)
+            with self.assertRaises(OSError):console.write_private(link,'overwrite',quiet=True)
+            self.assertEqual(victim.read_text(),'keep')
+
+    def test_since_last_json_first_run_follow_and_report_update(self):
+        import signal
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            kept=pathlib.Path(folder)/'last.json';rep=pathlib.Path(folder)/'report.md'
+            first=subprocess.run([sys.executable,script,'--demo','--since-last',str(kept),'--snapshot','--json'],capture_output=True,text=True)
+            self.assertEqual(first.returncode,0);self.assertEqual(json.loads(first.stdout),[])
+            self.assertEqual(kept.stat().st_mode&0o777,0o600)
+            kept.write_text(json.dumps(demo_data.earlier(NOW)))
+            done=subprocess.run([sys.executable,script,'--demo','--since-last',str(kept),'--export-report',str(rep)],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0);self.assertIn('## Changes since',rep.read_text())
+            self.assertEqual(len(json.loads(kept.read_text())['cases']),6)
+            kept.write_text(json.dumps(demo_data.earlier(NOW)))
+            child=subprocess.Popen([sys.executable,script,'--demo','--since-last',str(kept),'--follow','--json'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            try:
+                first_line=json.loads(child.stdout.readline());self.assertIn('change',first_line)
+                child.send_signal(signal.SIGTERM);_,errors=child.communicate(timeout=10)
+            finally:
+                if child.poll() is None:child.kill()
+            self.assertEqual(child.returncode,0);self.assertNotIn('Traceback',errors)
+            self.assertEqual(len(json.loads(kept.read_text())['cases']),6)
+
+    def test_operational_changes_cover_policy_model_worker_storage_and_audit_loss(self):
+        import compare_view,copy
+        old=demo_data.snapshot(NOW);new=copy.deepcopy(old)
+        # Normal IDLE <-> ANALYZING transitions do not spam operational alerts.
+        new['model_health']['status']='IDLE'
+        self.assertEqual(compare_view.changes(old,new),[])
+        new['heartbeat']['response_mode']='observe'
+        new['model_health']['status']='CLOCK SKEW'
+        new['response_worker']['status']='stopped'
+        new['storage_health']['pressure']=True
+        new['sensor_health']['audit']['lost']=3
+        new['sensor_health']['audit_spool']['dropped']=2
+        new['sensor_health']['audit_spool']['stream_gaps']=1
+        new['sensor_health']['audit_spool']['io_error_pending']=True
+        new['correlation_overload']={'time':NOW,'rejections':4}
+        found=compare_view.changes(old,new);tags={row['tag'] for row in found}
+        for tag in ('POLICY','MODEL','WORKER','STORAGE','AUDIT LOSS'):self.assertIn(tag,tags)
+        self.assertGreaterEqual(sum(row['tag']=='AUDIT LOSS' for row in found),4)
+
+    def test_drilldown_selection_in_responses_review_queue_changes_and_review_chain_fallback(self):
+        old=demo_data.earlier(NOW)
+        for mode in ('responses','review','queue'):
+            frame=console.render(self.data,124,30,mode,now=NOW,cursor=0)
+            self.assertGreaterEqual(frame.items,1);self.assertIsInstance(frame.picked,dict)
+            self.assertIn('▶','\n'.join(frame))
+            marked=next(row for row,line in enumerate(frame) if '▶' in line)
+            self.assertEqual(console.item_at(frame,marked),0,mode)
+            self.assertTrue(all(tui.cells(line)==124 for line in frame))
+        changes_frame=console.render(self.data,124,30,'both',now=NOW,overlay='changes',baseline=old,cursor=0)
+        self.assertGreaterEqual(changes_frame.items,1);self.assertIsInstance(changes_frame.picked,dict)
+        marked=next(row for row,line in enumerate(changes_frame) if '▶' in line)
+        self.assertEqual(console.item_at(changes_frame,marked),0)
+        # Chain view sets frame.picked immediately and falls back to review_cases when absent from recent cases.
+        chain_frame=console.render(self.data,124,30,'chain',now=NOW)
+        self.assertEqual(chain_frame.picked,console.ordered_cases(self.data)[0]['id'])
+        extra_case=dict(self.data['cases'][0],id='reviewonly1234567890abcd',status='review_required')
+        offline=dict(self.data,cases=[],review_cases=[extra_case])
+        self.assertIn('RECORDED FACTS','\n'.join(console.chain_lines(offline,100,extra_case['id'])))
+        fallback_frame=console.render(offline,124,30,'chain',now=NOW,case_id=extra_case['id'])
+        self.assertEqual(fallback_frame.picked,extra_case['id']);self.assertIn('review','\n'.join(fallback_frame))
+
+    def test_health_check_covers_model_state_audit_lost_and_json_reasons(self):
+        import copy
+        quiet=copy.deepcopy(self.data)
+        quiet['review_cases']=[];quiet['responses']=[]
+        quiet['sensor_health']['sources']=[dict(s,status='LIVE') for s in quiet['sensor_health']['sources']]
+        self.assertEqual(console.health_check(quiet,NOW)[0],0)
+        quiet['model_health']['status']='WAITING FOR MODEL'
+        self.assertEqual(console.health_check(quiet,NOW)[0],0)
+        for bad_state in ('CLOCK SKEW','BUDGET EXHAUSTED','RESPONSE BUDGET RESERVED','MODEL UNAVAILABLE'):
+            m=copy.deepcopy(quiet);m['model_health']['status']=bad_state
+            code,text=console.health_check(m,NOW);self.assertEqual(code,1,bad_state);self.assertIn(bad_state,text)
+        lost=copy.deepcopy(quiet);lost['sensor_health']['audit']['lost']=2
+        code,text=console.health_check(lost,NOW);self.assertEqual(code,1);self.assertIn('audit records lost',text)
+        script=str(pathlib.Path(console.__file__))
+        done=subprocess.run([sys.executable,script,'--demo','--check','--json'],capture_output=True,text=True)
+        payload=json.loads(done.stdout);self.assertEqual(done.returncode,1)
+        self.assertTrue(payload['reasons']);self.assertEqual(payload['model_status'],'ANALYZING');self.assertEqual(payload['worker_status'],'WORKER ONLINE')
+
+    def test_find_json_and_extended_case_search(self):
+        script=str(pathlib.Path(console.__file__))
+        done=subprocess.run([sys.executable,script,'--demo','--find',demo_data.ATTACKER,'--json'],capture_output=True,text=True)
+        self.assertEqual(done.returncode,0);payload=json.loads(done.stdout)
+        self.assertGreaterEqual(payload['hits'],3);self.assertTrue(payload['cases']);self.assertTrue(payload['responses']);self.assertIn('not evidence of absence',payload['scope'])
+        miss=subprocess.run([sys.executable,script,'--demo','--find','no-such-value','--json'],capture_output=True,text=True)
+        self.assertEqual(miss.returncode,1);self.assertEqual(json.loads(miss.stdout)['hits'],0)
+        err=subprocess.run([sys.executable,script,'--database','/nonexistent/x.db','--find','a','--json'],capture_output=True,text=True)
+        self.assertEqual(err.returncode,2);self.assertIn('error',json.loads(err.stdout))
+        # Extended case_text matches summary and evidence detail fields like crontab and useradd.
+        self.assertTrue(console.narrowed(self.data,'crontab')['cases'])
+        self.assertTrue(console.narrowed(self.data,'useradd')['cases'])
+
+    def test_insights_scroll_indicator_overview_filter_counts_and_back_footer(self):
+        small=console.render(self.data,80,24,'insights',now=NOW)
+        self.assertIn('Rows 1–','\n'.join(small));self.assertGreater(small.extent,0)
+        self.assertTrue(all(tui.cells(line)==80 for line in small))
+        ov=console.render(self.data,124,40,'both',now=NOW,query='sshd')
+        ov_text='\n'.join(ov);self.assertIn('Events',ov_text);self.assertIn('/60',ov_text)
+        self.assertIn(('Bksp','back'),console.footer_keys(124,'chain',can_back=True))
+        self.assertNotIn(('Bksp','back'),console.footer_keys(124,'chain',can_back=False))
+        self.assertNotIn(('Bksp','back'),console.footer_keys(124,'overlay',can_back=True))
+
+    def test_live_pty_drilldown_back_navigation_copy_and_overlay_isolation(self):
+        import os,pty,select,time
+        script=str(pathlib.Path(console.__file__))
+        master,slave=pty.openpty()
+        try:
+            proc=subprocess.Popen([sys.executable,script,'--demo','--width','110','--height','30'],stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+            os.close(slave);slave=-1
+            def drain(wait=0.35):
+                chunks=[];deadline=time.monotonic()+wait
+                while time.monotonic()<deadline:
+                    ready,_,_=select.select([master],[],[],max(0.02,deadline-time.monotonic()))
+                    if not ready:break
+                    try:data=os.read(master,65536)
+                    except OSError:break
+                    if not data:break
+                    chunks.append(data)
+                return b''.join(chunks)
+            def send(keys,wait=0.35):
+                os.write(master,keys);return drain(wait)
+            first=drain(0.6);self.assertIn(b'DEFENSE AGENT',first)
+            # Cases -> Enter -> Chain -> copy -> Backspace returns to Cases.
+            out=send(b'3');self.assertIn(b'ASSESSMENT / RESPONSE',out)
+            out=send(b'\r');self.assertIn(b'INCIDENT CHAIN',out);self.assertIn(b'Bksp',out)
+            out=send(b'y');self.assertIn(b'\x1b]52;c;',out)
+            out=send(b'\x7f');self.assertIn(b'ASSESSMENT / RESPONSE',out)
+            # Review -> select review case -> Enter -> Chain -> Backspace.
+            out=send(b'7');self.assertIn(b'REVIEW REQUIRED',out)
+            out=send(b'j\r');self.assertIn(b'INCIDENT CHAIN',out)
+            out=send(b'\x7f');self.assertIn(b'REVIEW REQUIRED',out)
+            # Queue -> Enter -> Chain -> Backspace.
+            out=send(b'8');self.assertIn(b'ANALYSIS QUEUE',out)
+            out=send(b'\r');self.assertIn(b'INCIDENT CHAIN',out)
+            out=send(b'\x7f');self.assertIn(b'ANALYSIS QUEUE',out)
+            # Changes overlay: row 0 is REVIEW (critical) -> Review view; Backspace -> c -> row 1 (NEW CASE) -> Chain.
+            out=send(b'c');self.assertIn(b'CHANGES',out)
+            out=send(b'\r');self.assertIn(b'REVIEW REQUIRED',out)
+            out=send(b'\x7f');self.assertIn(b'ANALYSIS QUEUE',out)
+            out=send(b'c');self.assertIn(b'CHANGES',out)
+            out=send(b'j\r');self.assertIn(b'INCIDENT CHAIN',out)
+            # Help overlay ignores 'n' and closes cleanly on Esc; 'q' exits cleanly.
+            out=send(b'?');self.assertIn(b'HELP',out)
+            send(b'n\x1b');send(b'q',wait=0.5)
+            _,errors=proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode,0);self.assertEqual(errors,b'')
+        finally:
+            if 'proc' in locals() and proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+            if slave>=0:os.close(slave)
+            os.close(master)
 
 if __name__=='__main__':unittest.main()

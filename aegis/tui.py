@@ -133,7 +133,7 @@ PILL_LEVELS = {
 }
 SYMBOLS = {'[i]': ('●  ', 'dim'), '[!]': ('▲  ', 'warning'), '[x]': ('✖  ', 'critical'), '[<>]': ('◆   ', 'defended'),
            '[OK]': ('●   ', 'healthy'), '[--]': ('○   ', 'dim'), '[!!]': ('▲   ', 'critical')}
-TOKEN = re.compile(r'(?P<symbol>\[(?:i|!|x|<>|OK|--|!!)\])|(?P<pill>\[[A-Z][A-Z0-9 /_+-]*\])|(?P<tag>\[[a-z][\w .:/-]*\])'
+TOKEN = re.compile(r'(?P<cursor>^▶ )|(?P<symbol>\[(?:i|!|x|<>|OK|--|!!)\])|(?P<pill>\[[A-Z][A-Z0-9 /_+-]*\])|(?P<tag>\[[a-z][\w .:/-]*\])'
                    r'|(?P<time>\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[\d.:+Z-]*|\b\d\d:\d\d:\d\d\b)|(?P<ref>#\d+\b)|(?P<kv>\b[a-z_]+=)'
                    r'|(?P<sep> [|/·] )|(?P<hex>\b[0-9a-f]{16,}\b)')
 HEADING = re.compile(r'^[A-Z][A-Z]+(?: [A-Z+&]+)*(?= [/—-] |\s*$)')
@@ -151,7 +151,8 @@ def highlight(text, level='neutral'):
     for match in TOKEN.finditer(text):
         if match.start() > position: out.append((text[position:match.start()], base))
         token = match.group(); kind = match.lastgroup
-        if kind == 'symbol': out.append((SYMBOLS[token][0], level if level != 'neutral' and token in ('[!]', '[i]') else SYMBOLS[token][1]))
+        if kind == 'cursor': out.append((token, 'accent-b'))
+        elif kind == 'symbol': out.append((SYMBOLS[token][0], level if level != 'neutral' and token in ('[!]', '[i]') else SYMBOLS[token][1]))
         elif kind == 'pill': out.append((' '+token[1:-1]+' ', 'pill-'+pill_level(token[1:-1], level)))
         elif kind == 'tag': out.append((token, 'accent2'))
         elif kind == 'time': out.append((token, 'dim'))

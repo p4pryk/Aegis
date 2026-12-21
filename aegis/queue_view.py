@@ -13,9 +13,10 @@ def read(conn):
     except sqlite3.OperationalError:
         return dict(queue_rows=[],queue_counts={},queue_available=False)
 
-def lines(data,width,now):
+def lines(data,width,now,cursor=None):
     from console import wrapped
-    out=[]
+    from entities_view import Rows
+    out=Rows();out.items=[]
     def add(text,level='neutral'):out.extend(wrapped(text,width,level))
     if not data.get('queue_available'):
         add('Queue data unavailable; this recording may predate queue tracking.','warning');return out
@@ -26,21 +27,24 @@ def lines(data,width,now):
     if overload:
         add('ENROLLMENT REFUSED: '+str(overload.get('rejections','at least 1'))+' attempts; last refusal '+str(max(0,int(now-overload.get('time',now))))+'s ago. Some events were not added to cases; this warning is historical.','critical')
     heartbeat=data.get('heartbeat',{});fresh=0<=now-heartbeat.get('time',0)<15
-    for row in rows:
+    for index,row in enumerate(rows):
         queued=row.get('queued_at');age=max(0,now-queued) if queued is not None else None
         add('-'*width)
-        add(row['id']+' / v'+str(row['version'])+' / '+row['kind'])
+        start=len(out);mark='▶ ' if cursor is not None and index==cursor else ''
+        add(mark+row['id']+' / v'+str(row['version'])+' / '+row['kind'])
         add('Subject: '+row['subject'])
         add('Wait: '+(str(int(age))+'s' if age is not None else 'not yet registered')+' | '+(row.get('reason') or 'WAITING FOR QUEUE REGISTRATION'),'warning')
         if row.get('root_id'):add('Chain '+row['root_id']+' / part '+str(row['part']))
         if not fresh or queued is None or not all(k in heartbeat for k in ('boot_id','analysis_window','queue_window')):
-            add('Timing unknown: current core heartbeat and queue registration required.','warning');continue
-        remaining=max(0,int(heartbeat['queue_window']-age))
-        add('Assessment expires in '+str(remaining)+'s; provider retries and budget still apply.')
-        if remaining==0:add('QUEUE EXPIRED: awaiting core reconciliation; no automatic response.','warning')
-        elif row['boot_id']!=heartbeat['boot_id'] or age>heartbeat['analysis_window']:
-            add('HISTORICAL ONLY: automatic response window expired or host rebooted.','warning')
-        elif not row.get('actions'):add('REVIEW ONLY: no containment actions in the recorded policy.')
-        else:add('Response time window open for '+str(max(0,int(heartbeat['analysis_window']-age)))+'s; model verdict and all executor checks still required.','warning')
+            add('Timing unknown: current core heartbeat and queue registration required.','warning')
+        else:
+            remaining=max(0,int(heartbeat['queue_window']-age))
+            add('Assessment expires in '+str(remaining)+'s; provider retries and budget still apply.')
+            if remaining==0:add('QUEUE EXPIRED: awaiting core reconciliation; no automatic response.','warning')
+            elif row['boot_id']!=heartbeat['boot_id'] or age>heartbeat['analysis_window']:
+                add('HISTORICAL ONLY: automatic response window expired or host rebooted.','warning')
+            elif not row.get('actions'):add('REVIEW ONLY: no containment actions in the recorded policy.')
+            else:add('Response time window open for '+str(max(0,int(heartbeat['analysis_window']-age)))+'s; model verdict and all executor checks still required.','warning')
+        out.spans.append((start,len(out)));out.items.append({'case_id':row['id'],'copy':row['id']})
     if not rows:add('No cases are currently awaiting assessment.')
     return out

@@ -39,9 +39,10 @@ def read_receipts(database):
     except (OSError,ValueError,TypeError,KeyError):
         return {'responses':[],'response_history_status':'UNAVAILABLE'}
 
-def history_lines(data,width,review=False):
-    from console import wrapped,decoded,stamp
-    lines=[]
+def history_lines(data,width,review=False,cursor=None):
+    from console import wrapped,decoded
+    from entities_view import Rows
+    lines=Rows();lines.items=[]
     status=data.get('response_history_status','UNAVAILABLE')
     if status!='AVAILABLE':lines+=wrapped('[!] Response receipt history unavailable. Check the executor and viewer permissions.',width,'warning')
     if data.get('response_history_more'):lines+=wrapped('[!] Showing the latest 200 receipts; older records remain in the root rollback ledger.',width,'warning')
@@ -52,10 +53,10 @@ def history_lines(data,width,review=False):
         state=row.get('state');refused=row.get('last_state')=='refused' and state!='restored'
         needs=state in ('prepared','forward_uncertain','undo_running','undo_uncertain') or refused
         if review and not needs:continue
-        count+=1
+        index=count;count+=1;start=len(lines);mark='▶ ' if cursor is not None and index==cursor else ''
         label='REVIEW REQUIRED' if needs else 'RESTORED' if state=='restored' else 'CONTAINED' if state=='contained' else 'UNKNOWN'
         level='critical' if needs else 'defended'
-        lines+=wrapped(f"{'[!]' if needs else '[<>]'} {timestamp(row.get('updated_at',row.get('time')))} [{label}] {row.get('action')} / {row.get('target') or 'restricted target'}",width,level)
+        lines+=wrapped(f"{mark}{'[!]' if needs else '[<>]'} {timestamp(row.get('updated_at',row.get('time')))} [{label}] {row.get('action')} / {row.get('target') or 'restricted target'}",width,level)
         lines+=wrapped('Receipt: '+str(row.get('id')),width)
         linked=[s.get('case_id') for s in data.get('response_steps',[]) if (decoded(s.get('result_json'),{}) or {}).get('undo_receipt')==row.get('id')]
         if linked:lines+=wrapped('Case: '+str(linked[0]),width)
@@ -64,25 +65,31 @@ def history_lines(data,width,review=False):
             lines+=wrapped('Reason: '+(row.get('error') or 'Operation was not conclusively completed.'),width,'warning')
             lines+=wrapped('Next: inspect the receipt and current host state as root; do not retry blindly.',width)
         else:lines+=wrapped('Rollback: '+('plan required; eligibility is rechecked' if row.get('eligible') and state=='contained' else 'completed' if state=='restored' else 'not available'),width)
+        lines.spans.append((start,len(lines)))
+        lines.items.append({'case_id':linked[0] if linked else None,'copy':row.get('id') or (linked[0] if linked else None)})
         lines.append('-'*width)
     if review:
         for case in data.get('review_cases',[]):
-            count+=1
+            index=count;count+=1;start=len(lines);mark='▶ ' if cursor is not None and index==cursor else ''
             evidence=decoded(case.get('evidence_json'),{}) or {}
             detail=decoded(case.get('review_details'),{}) or {}
-            lines+=wrapped('[!] '+timestamp(case.get('updated_at'))+' ['+str(case.get('status','')).upper()+'] Case: '+str(case.get('id')),width,'critical')
+            lines+=wrapped(mark+'[!] '+timestamp(case.get('updated_at'))+' ['+str(case.get('status','')).upper()+'] Case: '+str(case.get('id')),width,'critical')
             lines+=wrapped('Evidence: '+str(len(evidence.get('events',[])))+' events / '+str(len(evidence.get('edges',[])))+' links',width)
             reason=detail.get('error') or 'Response incomplete; inspect the recorded attempts and incident chain.'
             lines+=wrapped('Reason: '+re.sub(r'\b[0-9a-f]{32,}\b','[redacted]',str(reason),flags=re.I),width,'warning')
             lines+=wrapped('Next: open the incident with --case '+str(case.get('id'))+'; verify evidence and worker health before intervening.',width)
+            lines.spans.append((start,len(lines)))
+            lines.items.append({'case_id':case.get('id'),'copy':case.get('id')})
             lines.append('-'*width)
     if not review:
         for step in data.get('response_steps',[]):
+            index=count;count+=1;start=len(lines);mark='▶ ' if cursor is not None and index==cursor else ''
             action=decoded(step.get('action_json'),{}) or {};result=decoded(step.get('result_json'),{}) or {}
-            count+=1
             state=step.get('status','unknown');level='defended' if state=='executed' else 'critical' if state=='failed' else 'warning'
-            lines+=wrapped(f"[i] Case: {step.get('case_id')} / {action.get('action','unknown')} / {state.upper()} / attempts: {step.get('attempts',0)}",width,level)
+            lines+=wrapped(f"{mark}[i] Case: {step.get('case_id')} / {action.get('action','unknown')} / {state.upper()} / attempts: {step.get('attempts',0)}",width,level)
             lines+=wrapped('Receipt: '+str(result.get('undo_receipt','legacy or unavailable; inspect incident chain')),width)
+            lines.spans.append((start,len(lines)))
+            lines.items.append({'case_id':step.get('case_id'),'copy':result.get('undo_receipt') or step.get('case_id')})
             lines.append('-'*width)
         if data.get('response_steps_more'):lines+=wrapped('[!] Latest 200 response steps shown; older attempts remain in the database.',width,'warning')
     if not count:lines+=wrapped('No review items in the loaded records.' if review else 'No response receipts recorded.',width)

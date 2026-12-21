@@ -116,26 +116,27 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | Key | Action |
 | --- | --- |
 | `1`–`9`, `0`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
-| `↑` `↓`, `Enter` | In Events, Cases and Entities: move the selection; `Enter` shows the recorded fields of the event, opens the selected incident chain, or filters cases by the selected entity. |
-| `x`, `y` | Cases: pin the selected case to the top of the list (this console session only; nothing is stored). `y` asks the terminal to copy the selected case id or entity (OSC 52; terminals that do not support it ignore the request). |
+| `↑` `↓`, `Enter` | In Events, Cases, Entities, Responses, Review, Queue and Changes: move the selection; `Enter` shows the recorded fields of the event, opens the selected or linked incident chain, filters cases by the selected entity, or jumps to the changed view. |
+| `Backspace` | Return to the previous view, cursor, scroll position and filter after drilling down with `Enter`. |
+| `x`, `y` | Cases: pin the selected case to the top of the list (this console session only; nothing is stored). `y` asks the terminal to copy the selected case id, receipt id, entity or event subject (OSC 52; terminals that do not support it ignore the request). |
 | `T` | Timeline: the evidence of every loaded case on one time axis. |
 | `s` | Cases: cycle the sort order (recent, severity, evidence size). Entities: cycle the entity type. |
-| `j` `k`, arrows, `PgUp` `PgDn`, `g` `G` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
+| `j` `k`, arrows, `PgUp` `PgDn`, `g` `G`, `Home` `End` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
 | `n` `p` | Select the next or previous incident in the chain view. |
 | `/` | Filter the event and case panels by text (`Enter` applies, `Esc` clears). |
 | `f` | Cycle the severity filter: all, suspicious and above, errors only. |
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
 | `c`, `C` | Show what changed since the console opened (or since the `--compare` snapshot) / take a new baseline now. |
 | `r` | Rotate through the views automatically, for a wall display; `--rotate SECONDS` sets the interval (default 10, minimum 3). |
-| `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view, a click on a row in Events, Cases or Entities selects it and a second click opens it). Mouse mode disables the terminal's own text selection, so it is off by default. |
+| `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view, a click on a row in Events, Cases, Entities, Responses, Review, Queue or Changes selects it and a second click opens it). Mouse mode disables the terminal's own text selection, so it is off by default. |
 | `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
 
-The text filter also matches the addresses, accounts, paths and applications named in a case's evidence, and highlights its matches. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
+The text filter also matches case summaries and the addresses, accounts, paths, commands, units and applications named in a case's evidence, highlights its matches, and shows matched counts on Overview. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the event and case panels display. They do not alter evidence, the incident chain, the queue or any response decision.
 
 | Option | Effect |
 | --- | --- |
 | `--demo` | Render the synthetic dataset. Reads no database and no host state; useful for trying the console or taking screenshots. |
-| `--view NAME` | Open a view directly (`overview`, `events`, `cases`, `chain`, `sources`, `responses`, `review`, `queue`, `insights`); with `--snapshot`, print one frame of it. |
+| `--view NAME` | Open a view directly (`overview`, `events`, `cases`, `chain`, `sources`, `responses`, `review`, `queue`, `insights`, `entities`); with `--snapshot`, print one frame of it. |
 | `--insights` | Open the chart view; with `--snapshot`, print the full chart report. |
 | `--theme NAME` | Select a theme (also `AEGIS_THEME`). `mono` uses only bold, dim and reverse video. |
 | `--color auto\|always\|never` | Color for `--snapshot` output. The live console honors `NO_COLOR` and uses 24-bit color when `COLORTERM` announces it, otherwise the 256-color palette. |
@@ -144,11 +145,11 @@ The text filter also matches the addresses, accounts, paths and applications nam
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
 | `--rotate SECONDS` | Switch to the next view every `SECONDS`. |
 | `--compare FILE` | With `--snapshot`, print what changed since a snapshot saved with `--save-snapshot`; in the live console, use that snapshot as the baseline for `c`. |
-| `--since-last FILE` | Use the snapshot kept in `FILE` by the previous run as the baseline for `c` (or, with `--snapshot`, print the changes), then replace `FILE` with the current snapshot when the run ends. The first run has nothing to compare and only creates the file (mode `0600`); an unreadable file is reported and left unchanged. |
-| `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
-| `--find TEXT` | Print the loaded cases, entities, events and response receipts that mention `TEXT`. Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
-| `--follow` | No interface: print one line per recorded change (new case, assessment change, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` the first comparison is against that snapshot. |
-| `--json` | JSON output for `--check`, for `--compare` with `--snapshot`, and for `--follow` (one object per line). |
+| `--since-last FILE` | Use the snapshot kept in `FILE` by the previous run as the baseline for `c` (or for `--snapshot`, `--follow` and `--export-report`), then atomically replace `FILE` with the current snapshot when the run ends. The first run has nothing to compare (`[]` with `--json`) and only creates the file (mode `0600`, symlinks refused); an unreadable file is reported and left unchanged. |
+| `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, degraded model worker, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
+| `--find TEXT` | Print the loaded cases, entities, events and response receipts that mention `TEXT` (supports `--json`). Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
+| `--follow` | No interface: print one line per recorded change (new case, assessment change, operational state transition, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` or `--since-last FILE` the first comparison is against that snapshot. |
+| `--json` | JSON output for `--check`, `--find`, `--compare` with `--snapshot`, and `--follow` (one object per line). |
 | `--timeline` | With `--snapshot`, print the timeline. |
 | `--export-entities FILE` | Write the entity table as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
@@ -590,6 +591,18 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-21 — Drill-down across operational views, back navigation, richer diffs and CLI hardening
+
+- Responses (`6`), Review (`7`), Queue (`8`) and the Changes panel (`c`) now support arrow-key and mouse row selection with `Enter` drill-down into the linked incident chain or target view, and `y` copies the selected id, entity or event subject (also fixed for `--view chain` on initial open and added for Events and the event-detail overlay).
+- Add `Backspace` navigation history (`Bksp back` in the footer) to return to the previous view, cursor, scroll offset and filter after drilling down with `Enter`; overlays keep their own scroll position and ignore view-specific keys (`n`/`p`, `s`, `f`, `x`) while open.
+- Incident chain (`4`) now falls back to loaded `review_cases` when an older review item is outside the 40 most recent cases in a saved snapshot.
+- Changes (`c`, `--compare`, `--since-last`, `--follow`) now also report operational state transitions: response policy mode changes, degraded model-worker states (`CLOCK SKEW`, `BUDGET EXHAUSTED`, `RESPONSE BUDGET RESERVED`, `MODEL UNAVAILABLE`) and recovery, response-worker stop/recovery, storage pressure and increases in audit loss or enrollment refusals.
+- `--check` now flags degraded model-worker states and kernel `audit.lost`, and `--check --json` includes structured `reasons`, `model_status`, `worker_status` and `saved_snapshot`.
+- Add `--json` output for `--find`, align `--find` header width with its body, and extend `/` and `--find` case matching to redacted case summaries and evidence detail fields (`command`, `unit`, `exe`, `grp`, `operation`, `mechanism`, `method`, `request_id`).
+- Add a row-position scroll indicator to Insights (`9`) when charts overflow the terminal height, matched event/case counts to the Overview filter bar, and standard `Home`/`End` terminal escape sequences.
+- Harden private export and `--since-last` writes to be atomic (`0600`, symlink-refusing), fix `--since-last --snapshot --json` on the first run to return `[]`, and update the `--since-last` file on exit from `--follow` (with batch-flushed diffs) and `--export-report`.
+- Validated offline only: **468 unit tests** pass (9 root/Linux-only skips), including live pseudo-terminal drill-down and randomized fuzz checks. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-17 — Context footer and changes since the last run
 
