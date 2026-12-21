@@ -14,7 +14,7 @@ TACTICS = (('Initial access', ('http_sqli_signature', 'sqli_signature', 'http_at
            ('Execution', ('process_exec', 'application_signal')),
            ('Persistence', ('account_created', 'persistence_change', 'app_persistence_job', 'app_account_job', 'system_schedule')),
            ('Privilege change', ('identity_change', 'security_file_change', 'sudo_command', 'su_session_open', 'system_identity', 'system_privilege', 'system_authorization_denied')),
-           ('System & integrity', ('system_access_denied', 'system_kernel_security', 'system_sensor_failure', 'system_resource_failure', 'system_process_fault')))
+           ('System & integrity', ('system_access_denied', 'system_kernel_security', 'system_sensor_failure', 'system_resource_failure', 'system_process_fault', 'system_warning')))
 
 
 def tactics(data):
@@ -114,7 +114,8 @@ def lines(data, width, now):
         value = timing.get(key)
         legend_parts += [('█', style), ('\xa0'+label.replace(' ', '\xa0')+'\xa0', 'dim'), ((number(round(value))+'ms' if value is not None else '--'), 'neutral'), ('  ', 'neutral')]
     rows += wrap_parts(legend_parts, left-4)
-    rows += wrap_parts([('End to end ', 'dim'), (f'{total/1000:.2f}s' if total else '--', 'strong'), (' · measured stages of the latest case, not a latency guarantee', 'dim')], left-4)
+    case_note = [('Case ', 'dim'), (str(timing['case_id']), 'muted'), (' · ', 'border')] if timing.get('case_id') else []
+    rows += wrap_parts(case_note+[('End to end ', 'dim'), (f'{total/1000:.2f}s' if total else '--', 'strong'), (' · measured stages of the latest case, not a latency guarantee', 'dim')], left-4)
     block_latency = panel('LAST CASE · where the time went', rows, left)
 
     # Model budget.

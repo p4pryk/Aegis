@@ -56,25 +56,33 @@ def continuous(item, previous):
             and item.get('audit_stream_gaps',0)==previous.get('audit_stream_gaps',0))
 
 def main():
+    import os
     parser=argparse.ArgumentParser();parser.add_argument('--seconds',type=int,default=120);parser.add_argument('--output',required=True);parser.add_argument('--database',default='/var/lib/defense-agent/incidents.db');args=parser.parse_args()
     if not 10<=args.seconds<=7*86400:raise SystemExit('Duration must be between 10 seconds and seven days')
     path=pathlib.Path(args.output)
-    # Never overwrite evidence from a previous run.
-    with path.open('x') as out:
-        db=sqlite3.connect('file:'+args.database+'?mode=ro',uri=True,timeout=2)
-        started=time.monotonic();previous=None;failures=0;samples=0
-        while True:
-            try:
-                item=sample(db);samples+=1
-                if not continuous(item,previous):failures+=1
-                previous=item
-            except (sqlite3.Error,ValueError,TypeError):item={'time':time.time(),'error':'SAMPLE UNAVAILABLE'};failures+=1
-            out.write(json.dumps(item)+'\n');out.flush()
-            elapsed=time.monotonic()-started
-            if elapsed>=args.seconds:break
-            time.sleep(min(5,args.seconds-elapsed))
-        report={'elapsed_seconds':round(elapsed,2),'requested_seconds':args.seconds,'samples':samples,'failed_samples':failures,'passed':failures==0 and samples>0,'scope':'collector continuity only; attack accuracy and model latency require separate tests'}
-        out.write(json.dumps({'report':report})+'\n');print(json.dumps(report));db.close()
+    # Never overwrite evidence from a previous run; keep owner-only and refuse symlinks.
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w',encoding='utf-8') as out:
+        os.fchmod(out.fileno(),0o600)
+        uri=pathlib.Path(args.database).resolve().as_uri()+'?mode=ro'
+        db=sqlite3.connect(uri,uri=True,timeout=2)
+        try:
+            db.execute('PRAGMA query_only=ON')
+            started=time.monotonic();previous=None;failures=0;samples=0
+            while True:
+                try:
+                    item=sample(db);samples+=1
+                    if not continuous(item,previous):failures+=1
+                    previous=item
+                except (sqlite3.Error,ValueError,TypeError):item={'time':time.time(),'error':'SAMPLE UNAVAILABLE'};failures+=1
+                out.write(json.dumps(item)+'\n');out.flush()
+                elapsed=time.monotonic()-started
+                if elapsed>=args.seconds:break
+                time.sleep(min(5,args.seconds-elapsed))
+            report={'elapsed_seconds':round(elapsed,2),'requested_seconds':args.seconds,'samples':samples,'failed_samples':failures,'passed':failures==0 and samples>0,'scope':'collector continuity only; attack accuracy and model latency require separate tests'}
+            out.write(json.dumps({'report':report})+'\n');print(json.dumps(report))
+        finally:
+            db.close()
         if not report['passed']:raise SystemExit(1)
 
 if __name__=='__main__':main()

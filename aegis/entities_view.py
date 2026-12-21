@@ -53,13 +53,13 @@ def related(data, case):
     return sorted(out, key=lambda pair: (-len(pair[1]), -(pair[0].get('updated_at') or 0)))
 
 
-def csv_text(data, query='', severity=None):
+def csv_text(data, query='', severity=None, kind=None):
     """Entity table as CSV. Cells that a spreadsheet would read as a formula are neutralised."""
     import csv, datetime, io
     guard = lambda value: "'"+value if str(value)[:1] in ('=', '+', '-', '@', '\t', '\r') else str(value)
     allowed = {'warning': ('warning', 'critical'), 'critical': ('critical',)}.get(severity)
     needle = str(query).strip().lower()
-    rows = [r for r in extract(data) if (not allowed or r['level'] in allowed) and (not needle or needle in r['value'].lower() or needle in r['type'].lower())]
+    rows = [r for r in extract(data) if (not kind or r['type'] == kind) and (not allowed or r['level'] in allowed) and (not needle or needle in r['value'].lower() or needle in r['type'].lower())]
     stream = io.StringIO(); writer = csv.writer(stream, lineterminator='\n')
     writer.writerow(('type', 'entity', 'observations', 'cases', 'worst_level', 'last_seen_utc'))
     for row in rows:

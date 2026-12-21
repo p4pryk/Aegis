@@ -127,6 +127,8 @@ def health_check_details(data,now,error=None):
     try:audit_lost=int(audit.get('lost',0))>0
     except (TypeError,ValueError):audit_lost=False
     if audit_lost or spool.get('dropped',0) or audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending'):reasons.append('audit records lost or rejected')
+    journal_drops=sum(health[k]['dropped_events'] for k in ('journal','journal_context') if isinstance(health.get(k),dict) and type(health[k].get('dropped_events')) is int and health[k]['dropped_events']>0)
+    if journal_drops:reasons.append(f'{journal_drops} journal event{"s" if journal_drops!=1 else ""} dropped')
     if data.get('correlation_overload'):reasons.append('case enrollment refused')
     if reasons:
         clean=[safe(r) for r in reasons]
@@ -144,7 +146,9 @@ def find_matches(data,query):
     query=str(query).strip()
     if not query:return {'cases':[],'entities':[],'events':[],'responses':[]},0
     found=narrowed(data,query)
-    cases=ordered_cases(found)
+    seen_ids={c.get('id') for c in data.get('cases',[]) if isinstance(c,dict)}
+    extra_reviews=[c for c in data.get('review_cases',[]) if isinstance(c,dict) and c.get('id') not in seen_ids and matches(case_text(c),query)]
+    cases=ordered_cases(found)+sorted(extra_reviews,key=lambda c:c.get('updated_at',0),reverse=True)
     entities=[e for e in extract(data) if query.lower() in e['value'].lower()]
     events=ordered_events(found)
     receipts=[r for r in data.get('responses',[]) if isinstance(r,dict) and query.lower() in ' '.join(str(r.get(k,'')) for k in ('action','target','state','id')).lower()]
@@ -354,6 +358,28 @@ def find_case(data,case_id=None):
     if found is not None:return found
     return next((c for c in data.get('review_cases',[]) if isinstance(c,dict) and c.get('id')==case_id),None)
 
+def chain_parts(data,case):
+    """(part_number, loaded_parent_id, loaded_next_id) for multi-part continuation chains."""
+    if not isinstance(case,dict):return None,None,None
+    evidence=decoded(case.get('evidence_json'),{}) or {}
+    cont=evidence.get('continuation') if isinstance(evidence,dict) else None
+    part=cont.get('part') if isinstance(cont,dict) else None
+    parent_id=cont.get('parent_id') if isinstance(cont,dict) else None
+    parent=parent_id if parent_id and find_case(data,parent_id) else None
+    pool=[];seen=set()
+    for group in (data.get('cases',[]),data.get('review_cases',[])):
+        for item in group:
+            if isinstance(item,dict) and item.get('id') and item.get('id') not in seen:
+                seen.add(item['id']);pool.append(item)
+    children=[]
+    for item in pool:
+        ev=decoded(item.get('evidence_json'),{}) or {}
+        ic=ev.get('continuation') if isinstance(ev,dict) else None
+        if isinstance(ic,dict) and ic.get('parent_id')==case.get('id'):
+            children.append((ic.get('part') or 0,item.get('updated_at',0),item['id']))
+    children.sort()
+    return part,parent,children[0][2] if children else None
+
 def chain_lines(data,width,case_id=None):
     from incident_view import timeline
     case=find_case(data,case_id)
@@ -494,11 +520,12 @@ def source_lines(data,width,now):
 def help_lines(width):
     rows=[seg([('▍','accent'),('KEYS','heading')],width)]
     for keys,text in (('1 – 9, 0','switch view: overview, events, cases, chain, sources, responses, review, queue, insights, entities'),('Tab / Shift-Tab','next / previous view'),
-                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in chain · next / previous lane in timeline'),('R','chain: jump to the first related case sharing a recorded entity'),
+                      ('j k  ↑ ↓','scroll three rows'),('PgUp PgDn  g G','scroll a page / jump to top or bottom'),('n p','next / previous case in chain · next / previous lane in timeline'),('R','chain: cycle through related cases sharing a recorded entity'),
+                      ('[ ]','chain: jump to the previous or next loaded continuation part'),
                       ('↑ ↓  Enter','in events, cases, entities, responses, review, queue, changes and timeline: move the selection; Enter inspects the event, opens the chain, filters cases or jumps to the changed view'),
                       ('f  o','in event detail: filter cases by the event subject / open the latest loaded case naming it'),
-                      ('Backspace','return to the previous view and selection after drilling down with Enter, R, f or o'),('x  y','cases: pin the selected case to the top (this session only) / ask the terminal to copy the selected id, entity or subject'),('T','timeline: the evidence of every loaded case on one time axis'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse: wheel scrolls, a click switches tab or selects a row, a second click opens it'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
-                      ('/','filter events, cases and entities by text; Enter applies, Esc clears'),('f','cycle severity filter (events, cases, entities): all → suspicious and above → errors only'),
+                      ('Backspace','return to the previous view and selection after drilling down with Enter, R, [, ], f or o'),('x  y','cases: pin the selected case to the top (this session only) / ask the terminal to copy the selected id, entity or subject'),('T','timeline: the evidence of every loaded case on one time axis'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse: wheel scrolls, a click switches tab or selects a row, a second click opens it'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
+                      ('/','filter events, cases, entities, responses, review and queue by text; Enter applies, Esc clears'),('f','cycle severity filter (events, cases, entities): all → suspicious and above → errors only'),
                       ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
         rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
     rows+=[Line(' '*width),seg([('▍','accent'),('LEGEND','heading')],width)]
@@ -517,8 +544,9 @@ VIEW_KEYS={'events':(('↑↓','select'),('↵','fields'),('y','copy')),'cases':
 EXTRA_KEYS=(('/','filter'),('c','changes'),('T','timeline'),('f','severity'),('t','theme'),('⇥','next'))
 KEYS=(('0-9','views'),)+tuple(k for group in VIEW_KEYS.values() for k in group)+EXTRA_KEYS+(('?','help'),('q','quit'))
 
-def footer_keys(width,mode='both',note='',can_back=False,has_related=False):
+def footer_keys(width,mode='both',note='',can_back=False,has_related=False,has_parts=False):
     view_keys=list(VIEW_KEYS.get(mode,(('j/k','scroll'),)))
+    if mode=='chain' and has_parts:view_keys.insert(1,('[/]','part'))
     if mode=='chain' and has_related:view_keys.insert(1,('R','related'))
     fixed=[('0-9','views')]+([('Bksp','back')] if can_back and mode not in ('overlay','changes','timeline','event') else [])+view_keys
     tail=[('?','help'),('q','quit')];extras=list(EXTRA_KEYS)
@@ -529,10 +557,10 @@ def footer_keys(width,mode='both',note='',can_back=False,has_related=False):
     if size(fixed+tail)>room:fixed=[]
     return fixed+extras+tail
 
-def footer(width,prompt=None,note='',mode='both',can_back=False,has_related=False):
+def footer(width,prompt=None,note='',mode='both',can_back=False,has_related=False,has_parts=False):
     if prompt is not None:return [rule(width),seg([(' / ','key'),(' '+prompt,'strong'),('▏','accent'),('   Enter apply · Esc clear','dim')],width)]
     parts=[]
-    for key,label in footer_keys(width,mode,note,can_back,has_related):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
+    for key,label in footer_keys(width,mode,note,can_back,has_related,has_parts):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
 def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None,pins=(),detail=None,can_back=False):
@@ -544,7 +572,7 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
     shown=narrowed(data,query,severity) if mode in ('both','events','cases') else data
     active_filter=bool(query or severity)
     filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])
-    applied=0;extent=0;items=0;picked=None;origin=None;spans=[];has_related=False;tab_row=len(lines)-2-len(alerts(data,width,now,error))
+    applied=0;extent=0;items=0;picked=None;origin=None;spans=[];has_related=False;has_parts=False;tab_row=len(lines)-2-len(alerts(data,width,now,error))
     def pane(title,body,context=(),focus=None):
         nonlocal applied,extent,origin
         lines.extend(context)
@@ -642,17 +670,21 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         picked=current if current_case else None
         linked=related(data,current_case) if current_case else []
         has_related=bool(linked)
+        part_num,parent_part,next_part=chain_parts(data,current_case)
+        has_parts=bool(parent_part or next_part)
         position=f'{ids.index(current)+1} of {len(ids)}' if current in ids else ('review' if picked else '-- of '+str(len(ids)))
-        info=[('Case',position,'strong'),('Selected',current or 'none','muted')]+([('Related',len(linked),'accent')] if linked else [])
-        hint='   n/p case · R related · recorded evidence, read-only' if linked else '   n/p select · recorded evidence, read-only'
-        pane('INCIDENT CHAIN',chain_lines(data,inner,case_id),[seg([(' ','neutral')]+facts(info)+[(hint,'dim')],width)])
+        info=[('Case',position,'strong'),('Selected',current or 'none','muted')]+([('Part',part_num,'accent')] if part_num else [])+([('Related',len(linked),'accent')] if linked else [])
+        actions=['n/p case']+(['R related'] if linked else [])+(['[ prev part'] if parent_part else [])+(['] next part'] if next_part else [])+['recorded evidence, read-only']
+        pane('INCIDENT CHAIN',chain_lines(data,inner,case_id),[seg([(' ','neutral')]+facts(info)+[('   '+' · '.join(actions),'dim')],width)])
     elif mode=='sources':pane('SOURCE HEALTH',source_lines(data,inner,now),[source_strip(data,width,now,False)])
     elif mode=='queue':
-        raw=queue_lines(data,inner,now);items=len(raw.items)
+        raw=queue_lines(data,inner,now,query=query);items=len(raw.items)
         position=min(max(0,cursor),items-1) if cursor is not None and items else None
-        body=queue_lines(data,inner,now,position) if position is not None else raw
+        body=queue_lines(data,inner,now,position,query=query) if position is not None else raw
         picked=body.items[position] if position is not None else None
-        pane('ANALYSIS QUEUE',decorate(body,inner),[seg([(' ','neutral')]+parts_of(model_strip(data,width-1,now)),width)],
+        context=[seg([(' ','neutral')]+parts_of(model_strip(data,width-1,now)),width)]
+        if query:context.append(seg([(' ','neutral')]+facts([('Shown',f'{items}/{body.total}','strong')])+([('   ','neutral'),('filter ','dim'),(query,'accent')]),width))
+        pane('ANALYSIS QUEUE',decorate(body,inner),context,
              focus=body.spans[position] if position is not None else None)
         spans=list(body.spans)
     else:
@@ -660,20 +692,21 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         rows=data.get('responses',[])
         attention=sum(r.get('state') in ('prepared','forward_uncertain','undo_running','undo_uncertain') or (r.get('last_state')=='refused' and r.get('state')!='restored') for r in rows)+len(data.get('review_cases',[]))
         status=data.get('response_history_status','UNAVAILABLE')
-        raw=history_lines(data,inner,mode=='review');items=len(raw.items)
+        raw=history_lines(data,inner,mode=='review',query=query);items=len(raw.items)
         position=min(max(0,cursor),items-1) if cursor is not None and items else None
-        body=history_lines(data,inner,mode=='review',position) if position is not None else raw
+        body=history_lines(data,inner,mode=='review',position,query=query) if position is not None else raw
         picked=body.items[position] if position is not None else None
-        context=[seg([(' ','neutral')]+facts([('Receipts loaded:',len(rows),'neutral'),('Review items:',attention,'critical' if attention else 'healthy'),('History:',status,'healthy' if status=='AVAILABLE' else 'warning')]),width),
+        top_facts=[('Receipts loaded:',len(rows),'neutral'),('Review items:',attention,'critical' if attention else 'healthy'),('History:',status,'healthy' if status=='AVAILABLE' else 'warning')]+([('Shown:',f'{items}/{body.total}','strong')] if query else [])
+        context=[seg([(' ','neutral')]+facts(top_facts)+([('   ','neutral'),('filter ','dim'),(query,'accent')] if query else []),width),
                  seg([(' Recorded outcomes / not a live host-state check / read-only','warning')],width,'warning')]
         pane(TITLES[mode],decorate(body,inner),context,focus=body.spans[position] if position is not None else None)
         spans=list(body.spans)
     lines=lines[:max(0,height-2)]
     lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
     footer_mode=overlay if overlay in ('changes','timeline','event') else ('overlay' if overlay else mode)
-    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),footer_mode,can_back=can_back,has_related=has_related)
+    lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),footer_mode,can_back=can_back,has_related=has_related,has_parts=has_parts)
     frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
-    if query and not overlay and mode in ('both','events','cases','entities'):
+    if query and not overlay and mode in ('both','events','cases','entities','queue','responses','review'):
         first=tab_row+2
         for n in range(first,max(first,len(frame)-2)):frame[n]=mark(frame[n],query)
     frame.items=items;frame.cursor=min(max(0,cursor or 0),max(0,items-1));frame.picked=picked;frame.tabs=tuple(tab_spans(width,mode));frame.tab_row=tab_row
@@ -707,7 +740,7 @@ def read_snapshot(database,case_id=None):
         return {'response_steps':steps[:200],'response_steps_more':len(steps)>200,'cases':cases,'observations':events,'metrics':metrics,'review_cases':reviews[:200],'review_more':len(reviews)>200,**read_queue(conn),**states,**read_receipts(database)}
     finally:conn.close()
 
-def report(data,width,mode,case_id=None,error=None,now=None,query='',severity=None):
+def report(data,width,mode,case_id=None,error=None,now=None,query='',severity=None,entity_type=None):
     """Complete, untruncated text of one detail view for --snapshot."""
     now=time.time() if now is None else now
     if mode=='chain':return logo(width)+chain_lines(data,width,case_id)
@@ -717,11 +750,11 @@ def report(data,width,mode,case_id=None,error=None,now=None,query='',severity=No
         return logo(width)+source_heading(width,'INSIGHTS')+insight_lines(data,width,now)
     if mode=='entities':
         from entities_view import lines as entity_lines
-        return logo(width)+source_heading(width,'ENTITIES')+entity_lines(data,width,now,query=query,severity=severity)
-    if mode=='queue':output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+decorate(queue_lines(data,width,now),width)
+        return logo(width)+source_heading(width,'ENTITIES')+entity_lines(data,width,now,kind=entity_type,query=query,severity=severity)
+    if mode=='queue':output=logo(width)+source_heading(width,'ANALYSIS QUEUE')+decorate(queue_lines(data,width,now,query=query),width)
     else:
         from response_view import history_lines
-        output=logo(width)+source_heading(width,TITLES[mode])+decorate(history_lines(data,width,mode=='review'),width)
+        output=logo(width)+source_heading(width,TITLES[mode])+decorate(history_lines(data,width,mode=='review',query=query),width)
     if error:output+=wrapped('Event store unavailable; '+('queue' if mode=='queue' else 'review')+' coverage is incomplete.',width,'critical')
     return output
 
@@ -783,8 +816,10 @@ def main():
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
     parser.add_argument('--export-cases',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as CSV and exit')
-    parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, --snapshot, --export-cases and --export-entities')
-    parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot, --export-cases and --export-entities')
+    parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, responses, review, queue, --snapshot and CSV/HTML exports')
+    parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot and CSV/HTML exports')
+    parser.add_argument('--sort',choices=SORTS,default='recent',help='Sort order for Cases and --export-cases (recent, severity, evidence)')
+    parser.add_argument('--entity-type',choices=ENTITY_TYPES[1:],help='Entity type filter for Entities and --export-entities')
     parser.add_argument('--compare',metavar='FILE',help='Print what changed since a snapshot saved with --save-snapshot and exit; in the live console, use it as the baseline for c')
     parser.add_argument('--since-last',metavar='FILE',help='Compare against the snapshot kept in FILE from the previous run, then replace FILE with the current snapshot when the run ends')
     parser.add_argument('--check',action='store_true',help='Print a one-line health summary and exit 0 (ok), 1 (attention) or 2 (state unavailable)')
@@ -901,7 +936,7 @@ def main():
         now=frozen or time.time();frames=[]
         for key,label in VIEWS:
             selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
-            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None,cursor=0 if key in ('cases','entities') else None)))
+            frames.append((key,label,render(data,width,height,key,error=error,now=now,case_id=selected if key=='chain' else None,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,cursor=0 if key in ('cases','entities') else None)))
         if baseline is not None:frames.append(('changes','Changes',render(data,width,height,'both',error=error,now=now,overlay='changes',baseline=baseline)))
         frames.append(('timeline','Timeline',render(data,width,height,'both',error=error,now=now,overlay='timeline')))
         flagged=[e for e in ordered_events(data) if event_display(e)['level']!='neutral']
@@ -916,10 +951,10 @@ def main():
         if args.save_snapshot:write_private(args.save_snapshot,json.dumps(data,default=str))
         if args.export_entities:
             from entities_view import csv_text
-            write_private(args.export_entities,csv_text(data,query=query_filter,severity=args.severity))
+            write_private(args.export_entities,csv_text(data,query=query_filter,severity=args.severity,kind=args.entity_type))
         if args.export_cases:
             from report_export import cases_csv
-            write_private(args.export_cases,cases_csv(data,query=query_filter,severity=args.severity))
+            write_private(args.export_cases,cases_csv(data,query=query_filter,severity=args.severity,sort=args.sort))
         if args.since_last and args.export_report:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
         return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -937,7 +972,7 @@ def main():
         elif args.timeline:
             from timeline_view import lines as timeline_lines
             output=logo(width)+source_heading(width,'TIMELINE')+timeline_lines(data,width,frozen)
-        else:output=report(data,width,mode,args.case,error,frozen,query=query_filter,severity=args.severity)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,query=query_filter[:48],severity=args.severity,note=saved_note())
+        else:output=report(data,width,mode,args.case,error,frozen,query=query_filter,severity=args.severity,entity_type=args.entity_type)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,note=saved_note())
         colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
         depth=color_depth()
         print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
@@ -946,9 +981,9 @@ def main():
     import termios,tty
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
     theme=args.theme;depth=color_depth();query=query_filter[:48];severity=args.severity;overlay=False;prompt=None;history=collections.deque(maxlen=240)
-    drawn=None;lines=None;pending=collections.deque();modes=[key for key,_ in VIEWS];cursor=0;sort='recent';entity_type=None;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
+    drawn=None;lines=None;pending=collections.deque();modes=[key for key,_ in VIEWS];cursor=0;sort=args.sort;entity_type=args.entity_type;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
     pins=set();detail=None;pickers=('events','cases','entities','responses','review','queue')
-    overlay_offset=0;overlay_cursor=0;back_stack=collections.deque(maxlen=32)
+    overlay_offset=0;overlay_cursor=0;back_stack=collections.deque(maxlen=32);related_index={}
     rotate=max(3,args.rotate) if args.rotate else 0;next_rotate=time.monotonic()+rotate
     latest=lambda:next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
     def push_back():back_stack.append((mode,cursor,offset,query,severity,entity_type,sort,selected))
@@ -1090,9 +1125,17 @@ def main():
                     current_case=find_case(data,selected)
                     linked=related(data,current_case) if current_case else []
                     if linked:
-                        push_back();selected=linked[0][0]['id'];offset=0
-                        if len(linked)>1:toast=f'opened 1 of {len(linked)} related cases';toast_until=time.monotonic()+3
+                        cid=current_case.get('id')
+                        idx=related_index.get(cid,0)%len(linked)
+                        related_index[cid]=(idx+1)%len(linked)
+                        push_back();selected=linked[idx][0]['id'];offset=0
+                        if len(linked)>1:toast=f'related {idx+1} of {len(linked)} (Bksp, R for next)';toast_until=time.monotonic()+4
                     else:toast='no related cases loaded';toast_until=time.monotonic()+3
+                if not overlay and mode=='chain' and key in (b'[',b']'):
+                    _,parent_part,next_part=chain_parts(data,find_case(data,selected))
+                    target_part=parent_part if key==b'[' else next_part
+                    if target_part:push_back();selected=target_part;offset=0
+                    else:toast=('no earlier loaded part' if key==b'[' else 'no later loaded part');toast_until=time.monotonic()+3
                 page=max(3,height-12)
                 if action in MOVES:
                     if overlay=='changes':

@@ -113,3 +113,28 @@ class Continuity(unittest.TestCase):
             health['sources'][0]['status']=status;self.put('sensor_health',health)
             item=release_check.sample(self.db,self.now)
             self.assertFalse(release_check.continuous(item,None));self.assertIn('Kernel audit: '+status,item['unhealthy_sources'])
+
+    def test_cli_creates_private_output_refuses_symlinks_and_encodes_db_uri(self):
+        import io,os,pathlib,sys,tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            db_dir=pathlib.Path(folder)/'dir with # and space';db_dir.mkdir()
+            db_path=db_dir/'incidents.db'
+            with sqlite3.connect(db_path) as disk:
+                disk.execute('CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT)')
+                now=time.time()
+                disk.execute('INSERT INTO state VALUES (?,?)',('heartbeat',json.dumps({'time':now,'pid':123,'boot_id':'boot'})))
+                disk.execute('INSERT INTO state VALUES (?,?)',('sensor_health',json.dumps({'time':now,'audit':{'enabled':'1','lost':'0'},'audit_spool':{'dropped':0,'rows':0},'sources':[{'name':'Kernel audit','status':'LIVE'}]})))
+                disk.commit()
+            out_path=pathlib.Path(folder)/'soak.jsonl'
+            ticks=iter([0.0,10.5])
+            with patch.object(sys,'argv',['release_check.py','--seconds','10','--output',str(out_path),'--database',str(db_path)]), \
+                 patch.object(release_check.time,'monotonic',side_effect=lambda:next(ticks)), \
+                 patch.object(release_check.time,'sleep'), \
+                 patch('sys.stdout',io.StringIO()):
+                release_check.main()
+            self.assertEqual(out_path.stat().st_mode&0o777,0o600)
+            lines=[json.loads(line) for line in out_path.read_text().splitlines()]
+            self.assertTrue(lines[-1]['report']['passed'])
+            link=pathlib.Path(folder)/'link.jsonl';link.symlink_to(pathlib.Path(folder)/'other.jsonl')
+            with patch.object(sys,'argv',['release_check.py','--seconds','10','--output',str(link),'--database',str(db_path)]):
+                with self.assertRaises(FileExistsError):release_check.main()

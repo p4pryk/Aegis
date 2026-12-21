@@ -59,4 +59,13 @@ class QueueView(unittest.TestCase):
         with patch.object(agent.os,'open',side_effect=checked):self.engine.tick()
         self.assertEqual(self.store.db.execute('SELECT status FROM cases').fetchone()[0],'analysis_error')
 
+    def test_queue_text_filtering_and_empty_filter_message(self):
+        self.populate(3);data=self.data()
+        data['queue_rows'][1]['subject']='special-target'
+        data['queue_rows'][2]['reason']='COOLDOWN'
+        hit=queue_view.lines(data,104,self.now,query='special-target')
+        self.assertEqual(hit.total,3);self.assertEqual(len(hit.items),1);self.assertEqual(hit.items[0]['case_id'],data['queue_rows'][1]['id'])
+        miss=queue_view.lines(data,104,self.now,query='no-such-queued-item')
+        self.assertEqual(miss.total,3);self.assertEqual(miss.items,[]);self.assertIn('No queued cases match the active filter','\n'.join(miss))
+
 if __name__=='__main__':unittest.main()

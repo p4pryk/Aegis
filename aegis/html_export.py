@@ -30,7 +30,7 @@ def frame_html(lines):
 def document(frames, theme='aegis', demo=False, now=None):
     """``frames`` is [(key, label, rows)]; every frame becomes one terminal window."""
     background = BACKGROUNDS.get(theme, '#0b1220')
-    when = datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S') if now else ''
+    when = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC') if now else ''
     note = 'Synthetic demo dataset — not a recording of a host.' if demo else 'Recorded console frames — not a live host-state check.'
     windows = ''.join(
         f'<section class="window" id="{html.escape(key)}"><header><i></i><i></i><i></i><b>aegis — {html.escape(label.lower())}</b></header>'

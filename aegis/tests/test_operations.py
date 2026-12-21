@@ -360,6 +360,27 @@ class Operations(unittest.TestCase):
         self.assertTrue(maintenance.rotate_consumed_app_log(self.engine));self.assertEqual(path.stat().st_size,0)
         self.assertEqual(self.store.state('app_offset')['offset'],0)
 
+    def test_list_reviews_is_readonly_redacts_tokens_and_reports_pending_response(self):
+        import subprocess
+        token='a'*32;err_tok='b'*36
+        c1=self.case('sub '+token,status='review_required',age=5)
+        c2=self.case('other',status='analysis_error',age=20)
+        self.case('ok',status='observing',age=1)
+        self.store.db.execute('UPDATE cases SET version=3 WHERE id=?',(c1,))
+        self.store.db.execute('INSERT INTO case_status_history VALUES (?,?,?,?)',(c1,'review_required',time.time(),json.dumps({'error':'failed '+err_tok})))
+        self.store.db.execute('INSERT INTO response_steps(case_id,position,action_json,request_json,status,attempts) VALUES (?,?,?,?,?,?)',(c1,0,'{}','{}','pending',0))
+        self.store.db.commit()
+        before=self.store.db.total_changes
+        items=maintenance.list_reviews(self.store.path)
+        self.assertEqual(self.store.db.total_changes,before)
+        self.assertEqual([i['id'] for i in items],[c1,c2])
+        self.assertEqual(items[0]['version'],3);self.assertTrue(items[0]['pending_response']);self.assertFalse(items[1]['pending_response'])
+        self.assertNotIn(token,items[0]['subject']);self.assertNotIn(err_tok,items[0]['reason'])
+        cli_json=subprocess.check_output([sys.executable,str(pathlib.Path(maintenance.__file__)),'--database',str(self.store.path),'--list-reviews','--json'],text=True)
+        self.assertEqual(len(json.loads(cli_json)),2)
+        cli_text=subprocess.check_output([sys.executable,str(pathlib.Path(maintenance.__file__)),'--database',str(self.store.path),'--list-reviews'],text=True)
+        self.assertIn(c1+' v3 [REVIEW_REQUIRED]',cli_text);self.assertIn('[PENDING RESPONSE]',cli_text)
+
 
 class AsyncEnrollment(unittest.TestCase):
     setUp=fixtures.Correlation.setUp

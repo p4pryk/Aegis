@@ -118,14 +118,15 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | `1`–`9`, `0`, `Tab` / `Shift-Tab` | Switch view / next and previous view. |
 | `↑` `↓`, `Enter` | In Events, Cases, Entities, Responses, Review, Queue, Changes and Timeline: move the selection; `Enter` shows the recorded fields of the event, opens the selected or linked incident chain, filters cases by the selected entity, or jumps to the changed view. |
 | `f`, `o` *(in Event detail)* | Filter Cases by the event's subject (`f`), or jump directly to the latest loaded case naming that subject (`o`). |
-| `R` *(in Chain)* | Jump to the first related case sharing a recorded entity (context only; `Backspace` returns). |
-| `Backspace` | Return to the previous view, cursor, scroll position and filter after drilling down with `Enter`, `R`, `f` or `o`. |
+| `R` *(in Chain)* | Cycle through related cases sharing a recorded entity (context only; press `Backspace` then `R` to step through multiple related cases). |
+| `[`, `]` *(in Chain)* | Jump to the previous or next loaded continuation part of a multi-part chain (`Backspace` returns). |
+| `Backspace` | Return to the previous view, cursor, scroll position and filter after drilling down with `Enter`, `R`, `[`, `]`, `f` or `o`. |
 | `x`, `y` | Cases: pin the selected case to the top of the list (this console session only; nothing is stored). `y` asks the terminal to copy the selected case id, lane case id, receipt id, entity or event subject (OSC 52; terminals that do not support it ignore the request). |
 | `T` | Timeline: the evidence of every loaded case on one time axis (`n`/`p` or mouse click picks a lane, `Enter` opens its chain, `j`/`k` scrolls the chronological event list). |
 | `s` | Cases: cycle the sort order (recent, severity, evidence size). Entities: cycle the entity type. |
 | `j` `k`, arrows, `PgUp` `PgDn`, `g` `G`, `Home` `End` | Scroll any single-pane view; the frame shows the position and a scroll thumb. |
 | `n` `p` | Select the next or previous incident in the chain view, or next/previous case lane in the timeline. |
-| `/` | Filter Events, Cases and Entities by text (`Enter` applies, `Esc` clears). |
+| `/` | Filter Events, Cases, Entities, Responses, Review and Queue by text (`Enter` applies, `Esc` clears). |
 | `f` | Cycle the severity filter (Events, Cases, Entities): all, suspicious and above, errors only. |
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
 | `c`, `C` | Show what changed since the console opened (or since the `--compare` snapshot) / take a new baseline now. |
@@ -133,7 +134,7 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | `b`, `m` | Toggle the terminal bell for new findings / mouse support (wheel scrolls, a click on the tab bar switches view, a click on a row in Events, Cases, Entities, Responses, Review, Queue, Changes or Timeline selects it and a second click opens it). Mouse mode disables the terminal's own text selection, so it is off by default. |
 | `space`, `?`, `q` | Pause the display, toggle the key and legend help, quit. |
 
-The text filter also matches case summaries and the addresses, accounts, paths, commands, units and applications named in a case's evidence, highlights its matches across Events, Cases, Overview and Entities, and shows matched counts on Overview and Entities. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the display shows. They do not alter evidence, the incident chain, the queue or any response decision.
+The text filter also matches case summaries and the addresses, accounts, paths, commands, units and applications named in a case's evidence, highlights its matches across Events, Cases, Overview, Entities, Responses, Review and Queue, and shows matched counts in the view header. When a suspicious, failed or defended case appears or changes its assessment label while the console is open, the footer shows a short notice. The filters change only what the display shows. They do not alter evidence, the incident chain, the queue or any response decision.
 
 | Option | Effect |
 | --- | --- |
@@ -144,20 +145,22 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--color auto\|always\|never` | Color for `--snapshot` output. The live console honors `NO_COLOR` and uses 24-bit color when `COLORTERM` announces it, otherwise the 256-color palette. |
 | `--ascii` | Replace box-drawing and block characters with ASCII. Selected automatically when the output encoding is not UTF-8. |
 | `--entities` | Open the entity pivot; with `--snapshot`, print the full table. |
-| `--filter TEXT` | Apply an initial text filter to Events, Cases, Entities, `--snapshot`, `--export-cases` and `--export-entities`. |
-| `--severity warning\|critical` | Apply a severity filter (`warning` for suspicious and above, `critical` for errors only) to Events, Cases, Entities, `--snapshot`, `--export-cases` and `--export-entities`. |
+| `--filter TEXT` | Apply an initial text filter to Events, Cases, Entities, Responses, Review, Queue, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
+| `--severity warning\|critical` | Apply a severity filter (`warning` for suspicious and above, `critical` for errors only) to Events, Cases, Entities, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
+| `--sort recent\|severity\|evidence` | Set the sort order for Cases (`3`), `--snapshot` and `--export-cases`. |
+| `--entity-type TYPE` | Filter Entities (`0`), `--snapshot --entities` and `--export-entities` to one type (`address`, `account`, `path`, `service`, `application`). |
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
 | `--rotate SECONDS` | Switch to the next view every `SECONDS`. |
 | `--compare FILE` | With `--snapshot`, print what changed since a snapshot saved with `--save-snapshot`; in the live console, use that snapshot as the baseline for `c`. |
 | `--since-last FILE` | Use the snapshot kept in `FILE` by the previous run as the baseline for `c` (or for `--snapshot`, `--follow` and `--export-report`), then atomically replace `FILE` with the current snapshot when the run ends. The first run has nothing to compare (`[]` with `--json`) and only creates the file (mode `0600`, symlinks refused); an unreadable file is reported and left unchanged. |
-| `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, degraded model worker, lost audit records, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
-| `--find TEXT` | Print the loaded cases, entities, events and response receipts that mention `TEXT` (supports `--json`). Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
+| `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, degraded model worker, lost audit records, dropped journal events, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
+| `--find TEXT` | Print the loaded cases (including `review_cases`), entities, events and response receipts that mention `TEXT` (supports `--json`). Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
 | `--follow` | No interface: print one line per recorded change (new case, assessment change, operational state transition, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` or `--since-last FILE` the first comparison is against that snapshot. |
 | `--json` | JSON output for `--check`, `--find`, `--compare` with `--snapshot`, and `--follow` (one object per line). |
 | `--timeline` | With `--snapshot`, print the timeline. |
-| `--export-cases FILE` | Write loaded cases (respecting `--filter` and `--severity`) as CSV (mode `0600`, formula cells prefixed with `'`, 32+ hex tokens redacted) and exit. |
-| `--export-entities FILE` | Write the entity table (respecting `--filter` and `--severity`) as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
-| `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests) and exit. |
+| `--export-cases FILE` | Write loaded cases (respecting `--filter`, `--severity` and `--sort`) as CSV (mode `0600`, formula cells prefixed with `'`, 32+ hex tokens redacted) and exit. |
+| `--export-entities FILE` | Write the entity table (respecting `--filter`, `--severity` and `--entity-type`) as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
+| `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests, UTC timestamp) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state (including storage, queue, review and audit stream-gap counts), collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case (including loaded `review_cases`). |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
@@ -264,9 +267,10 @@ The response worker also runs bounded maintenance approximately once per minute:
 
 Restart the core, response worker and auditd after changing collection/storage limits. Each maintenance pass removes at most 100 completed cases and 500 obsolete model files. Active cases and their current model results are protected. Database pages are reclaimed incrementally; the installer converts older databases once while services are stopped. Application-log reading, writing and truncation share a file lock. If unread data or active evidence prevents cleanup, the terminal reports pressure instead of deleting it. SQLite rollback journals can temporarily require additional disk space. Quarantine backups, the training application's own database and system journals are outside this retention policy.
 
-Cases in `review_required`, `analysis_error` and `defense_error` are also retained under pressure until an operator explicitly completes the review. This can fill the database: monitor the storage-pressure indicator, export evidence as needed, and investigate promptly. Once reviewed, close a specific unchanged version using the version shown in its case details:
+Cases in `review_required`, `analysis_error` and `defense_error` are also retained under pressure until an operator explicitly completes the review. This can fill the database: monitor the storage-pressure indicator, export evidence as needed, and investigate promptly. List open review items with their current versions (read-only), then close a specific unchanged version once reviewed:
 
 ```bash
+sudo python3 /opt/defense-agent/maintenance.py --list-reviews
 sudo python3 /opt/defense-agent/maintenance.py CASE_ID --resolve-review --version VERSION --reason "Investigation completed"
 ```
 
@@ -356,9 +360,9 @@ sudo python3 aegis/live-release-tests.py
 sudo python3 aegis/release_check.py --seconds 259200 --output /root/aegis-soak.jsonl
 ```
 
-`release_check.py` is read-only and reports the actual duration and continuity checks; a short run cannot pass a 72-hour requirement. It does not generate attacks, prove detection accuracy or claim a response-time SLA. Long tests remain explicit release gates until their results are recorded. External notification delivery is deferred.
+`release_check.py` is read-only, creates its output file exclusively (`0600`, symlinks refused) and reports the actual duration and continuity checks; a short run cannot pass a 72-hour requirement. It does not generate attacks, prove detection accuracy or claim a response-time SLA. Long tests remain explicit release gates until their results are recorded. External notification delivery is deferred.
 
-Use `sudo python3 /opt/defense-agent/latency_report.py` to summarize recorded case stages and executed response steps locally. Percentiles are reported with sample and missing-value counts; they are not a kernel-to-response SLA, and stages may have different populations.
+Use `sudo python3 /opt/defense-agent/latency_report.py` (optionally `--since SECONDS` and `--text`) to summarize recorded case stages and executed response steps locally. Percentiles are reported with sample and missing-value counts; they are not a kernel-to-response SLA, and stages may have different populations.
 
 In a November 22 short Azure VM fixture, synthetic records were inserted directly into a disposable audit inbox and timed until observed in the core database. Each phase lasted about four seconds; timings are upper bounds that include 100–200 ms polling and query time.
 
@@ -596,6 +600,15 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-21 — Operational view filtering, continuation navigation, gap fidelity and CLI tool hardening
+
+- Extend `/` text filtering, match highlighting, `Shown/Total` counts and honest empty-filter messages to Responses (`6`), Review (`7`) and Queue (`8`), and display case version (`vN`) and kind label on Review Required items so operators can close reviews directly without extra queries.
+- Add `[` / `]` navigation in Incident Chain (`4`) to jump between loaded continuation parts (with `Part N` and contextual footer hints), and update `R` to cycle across all related cases of an incident (`Backspace`, then `R` steps to the next related case instead of bouncing between two).
+- Add `--sort recent|severity|evidence` and `--entity-type address|account|path|service|application` CLI flags (honored by live views, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`), and format `--export-html` timestamps explicitly in UTC.
+- Expand gap and search fidelity: `--find` now searches `review_cases` outside the 40-case window (deduplicated); `--check` flags dropped journal events; Changes (`c`, `--compare`, `--since-last`, `--follow`) report journal dropped-event increases, journal cursor gaps and audit parse-error increases; Insights (`9`) includes `system_warning` in **System & integrity** and displays `latest_timing.case_id`.
+- Harden and extend operational CLI tools: add read-only `--list-reviews` (and `--json`, with 32+ hex redaction and pending-response flags) to `maintenance.py`; add `--since SECONDS` window filtering and `--text` summary table to `latency_report.py`; enforce `PRAGMA query_only=ON` across read-only connections; and harden `release_check.py` with safe SQLite URI encoding, `0600` `O_NOFOLLOW` exclusive output creation and guaranteed DB cleanup.
+- Validated offline only: **483 unit tests** pass (9 root/Linux-only skips), including live pseudo-terminal navigation and 160-step randomized PTY fuzz checks. Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-21 — System telemetry visibility, timeline/chain navigation, filtering & CSV exports, and expanded local diagnostics
 

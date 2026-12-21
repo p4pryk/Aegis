@@ -96,10 +96,13 @@ def changes(old, new):
 
     old_health = old.get('sensor_health') or {}; new_health = new.get('sensor_health') or {}
     old_spool = old_health.get('audit_spool') or {}; new_spool = new_health.get('audit_spool') or {}
+    sources = lambda data: {s.get('name'): s for s in (data.get('sensor_health') or {}).get('sources', []) if isinstance(s, dict)}
+    was_src, now_src = sources(old), sources(new)
     for label, a, b in (
         ('kernel audit lost', (old_health.get('audit') or {}).get('lost'), (new_health.get('audit') or {}).get('lost')),
         ('audit inbox rejected', old_spool.get('dropped'), new_spool.get('dropped')),
         ('audit stream gaps', old_spool.get('stream_gaps'), new_spool.get('stream_gaps')),
+        ('audit parse errors', (was_src.get('Kernel audit') or {}).get('audit_parse_errors'), (now_src.get('Kernel audit') or {}).get('audit_parse_errors')),
         ('case enrollment refusals', (old.get('correlation_overload') or {}).get('rejections', 0), (new.get('correlation_overload') or {}).get('rejections', 0)),
     ):
         va, vb = _nonneg_int(a), _nonneg_int(b)
@@ -107,9 +110,16 @@ def changes(old, new):
             add('AUDIT LOSS', 'critical', f'{label}: {va} → {vb} (+{vb-va})')
     if not old_spool.get('io_error_pending') and new_spool.get('io_error_pending'):
         add('AUDIT LOSS', 'critical', 'pending audit I/O loss marker recorded')
+    for key, label in (('journal', 'SSH journal'), ('journal_context', 'Service journal')):
+        oj = old_health.get(key) if isinstance(old_health.get(key), dict) else {}
+        nj = new_health.get(key) if isinstance(new_health.get(key), dict) else {}
+        va, vb = _nonneg_int(oj.get('dropped_events')), _nonneg_int(nj.get('dropped_events'))
+        if va is not None and vb is not None and vb > va:
+            add('COLLECTOR', 'critical', f'{label} dropped events: {va} → {vb} (+{vb-va})')
+        if not oj.get('cursor_gap_at') and nj.get('cursor_gap_at'):
+            add('COLLECTOR', 'warning', f'{label}: cursor gap reported')
 
-    sources = lambda data: {s.get('name'): s for s in (data.get('sensor_health') or {}).get('sources', []) if isinstance(s, dict)}
-    was, now = sources(old), sources(new)
+    was, now = was_src, now_src
     for name, source in now.items():
         status = source.get('status', 'UNKNOWN'); previous = was.get(name, {}).get('status')
         if name not in was: add('COLLECTOR', SOURCE_LEVEL.get(status, 'neutral'), f'{name}: now reported as {status}')

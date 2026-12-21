@@ -750,4 +750,147 @@ class ConsoleVisuals(unittest.TestCase):
             if slave>=0:os.close(slave)
             os.close(master)
 
+    def test_compare_health_find_insights_and_html_utc(self):
+        import compare_view,copy
+        old=copy.deepcopy(self.data);new=copy.deepcopy(self.data)
+        old['sensor_health']['journal']={'dropped_events':0,'cursor_gap_at':None}
+        new['sensor_health']['journal']={'dropped_events':4,'cursor_gap_at':NOW-5}
+        old['sensor_health']['journal_context']={'dropped_events':1,'cursor_gap_at':None}
+        new['sensor_health']['journal_context']={'dropped_events':3,'cursor_gap_at':None}
+        for s in old['sensor_health']['sources']:
+            if s.get('name')=='Kernel audit':s['audit_parse_errors']=0
+        for s in new['sensor_health']['sources']:
+            if s.get('name')=='Kernel audit':s['audit_parse_errors']=2
+        diffs=compare_view.changes(old,new)
+        texts='\n'.join(r['text'] for r in diffs)
+        self.assertIn('SSH journal dropped events: 0 → 4 (+4)',texts)
+        self.assertIn('Service journal dropped events: 1 → 3 (+2)',texts)
+        self.assertIn('SSH journal: cursor gap reported',texts)
+        self.assertIn('audit parse errors: 0 → 2 (+2)',texts)
+        # health_check_details flags dropped journal events on an otherwise clean snapshot.
+        quiet={'heartbeat':{'time':NOW-2,'response_mode':'observe'},'response_worker':{'time':NOW-2,'status':'online'},
+               'sensor_health':{'time':NOW-2,'sources':[{'name':'Kernel audit','status':'LIVE'}],'audit':{'lost':0},'audit_spool':{'dropped':0},'journal':{'dropped_events':2},'journal_context':{'dropped_events':0}}}
+        code,line,reasons=console.health_check_details(quiet,NOW)
+        self.assertEqual(code,1);self.assertIn('journal events dropped',line);self.assertTrue(reasons)
+        # find_matches searches review_cases outside the 40-case window without duplicating loaded cases.
+        with_rev=copy.deepcopy(self.data)
+        rev_only=copy.deepcopy(self.data['cases'][0]);rev_only['id']='rev-only-case-42';rev_only['subject']='unique-rev-marker'
+        with_rev['review_cases']=[self.data['cases'][0],rev_only]
+        matched,hits=console.find_matches(with_rev,'unique-rev-marker')
+        self.assertGreaterEqual(hits,1);self.assertEqual([c['id'] for c in matched['cases']],['rev-only-case-42'])
+        # Insights counts system_warning under System & integrity and shows latest_timing case_id.
+        groups={label:count for label,count,_ in insights_view.tactics({'observations':[{'kind':'system_warning','subject':'systemd','time':NOW-2}]})}
+        self.assertEqual(groups['System & integrity'],1)
+        timed=copy.deepcopy(self.data);timed['latest_timing']=dict(timed.get('latest_timing',{}),case_id='timing-case-77')
+        self.assertIn('Case timing-case-77','\n'.join(insights_view.lines(timed,120,NOW)))
+        # HTML export includes explicit UTC timestamp.
+        page=html_export.document([('both','Overview',console.render(self.data,104,30,'both',now=NOW))],'aegis',demo=True,now=NOW)
+        self.assertIn('UTC',page)
+
+    def test_chain_parts_navigation_sort_entity_type_and_operational_filters(self):
+        import copy,csv,io
+        def make_part(cid,part,parent,updated,ip='198.51.100.55'):
+            ev={'events':[{'event_id':cid+'-e1','event_time':updated-1,'kind':'ssh_auth_failure','subject':ip,'details':{'ip':ip}}],
+                'edges':[],'continuation':{'root_id':'part-1','parent_id':parent,'part':part}}
+            return {'id':cid,'version':1,'kind':'ssh_threshold','subject':ip,'status':'observing','updated_at':updated,
+                    'evidence_json':json.dumps(ev),'analysis_json':'{}','result_json':'[]'}
+        p1=make_part('part-1',1,None,NOW-30);p2=make_part('part-2',2,'part-1',NOW-20);p3=make_part('part-3',3,'part-2',NOW-10)
+        chain_data={'cases':[p3,p2,p1],'heartbeat':{'time':NOW-1,'response_mode':'observe'}}
+        self.assertEqual(console.chain_parts(chain_data,p2),(2,'part-1','part-3'))
+        self.assertEqual(console.chain_parts(chain_data,p1),(1,None,'part-2'))
+        self.assertEqual(console.chain_parts(chain_data,p3),(3,'part-2',None))
+        frame=console.render(chain_data,124,36,'chain',now=NOW,case_id='part-2')
+        text='\n'.join(frame)
+        self.assertIn('Part 2',text);self.assertIn('[ prev part',text);self.assertIn('] next part',text)
+        self.assertIn(('[/]','part'),console.footer_keys(124,'chain',has_parts=True))
+        # Operational views (queue, responses, review) support query filtering while keeping exact frame bounds.
+        for mode,needle in (('queue','demo'),('review','d274e170'),('responses','203.0.113.77')):
+            f=console.render(self.data,118,30,mode,now=NOW,query=needle,cursor=0)
+            self.assertEqual(len(f),30);self.assertTrue(all(tui.cells(line)==118 for line in f))
+            self.assertIn('filter', '\n'.join(f));self.assertIn('Shown','\n'.join(f))
+        # CLI --sort and --entity-type with CSV exports and --snapshot.
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            cases_file=pathlib.Path(folder)/'cases.csv';ent_file=pathlib.Path(folder)/'ent.csv'
+            subprocess.check_call([sys.executable,script,'--demo','--export-cases',str(cases_file),'--sort','evidence'],stdout=subprocess.DEVNULL)
+            c_rows=list(csv.reader(io.StringIO(cases_file.read_text())))[1:]
+            counts=[int(r[7]) for r in c_rows]
+            self.assertEqual(counts,sorted(counts,reverse=True))
+            subprocess.check_call([sys.executable,script,'--demo','--export-entities',str(ent_file),'--entity-type','address'],stdout=subprocess.DEVNULL)
+            e_rows=list(csv.reader(io.StringIO(ent_file.read_text())))[1:]
+            self.assertTrue(e_rows);self.assertTrue(all(r[0]=='address' for r in e_rows))
+            snap=subprocess.check_output([sys.executable,script,'--demo','--snapshot','--view','cases','--sort','severity','--width','110','--height','30'],text=True)
+            self.assertIn('Sort severity',snap)
+
+    def test_live_pty_continuation_parts_multi_related_cycling_and_operational_filters(self):
+        import os,pty,re,select,time
+        ansi=re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]')
+        def mk(cid,updated,ip,user,cont=None):
+            ev={'events':[{'event_id':cid+'-e','event_time':updated-1,'kind':'ssh_auth_failure','subject':ip,'details':{'ip':ip,'user':user}}],'edges':[]}
+            if cont:ev['continuation']=cont
+            return {'id':cid,'version':2,'kind':'ssh_threshold','subject':ip,'status':'review_required','updated_at':updated,
+                    'evidence_json':json.dumps(ev),'analysis_json':'{}','result_json':'[]','review_details':json.dumps({'error':'deadline exceeded on '+cid})}
+        p1=mk('case-part-1',NOW-40,'198.51.100.10','alice',{'root_id':'case-part-1','parent_id':None,'part':1})
+        p2=mk('case-part-2',NOW-30,'198.51.100.10','alice',{'root_id':'case-part-1','parent_id':'case-part-1','part':2})
+        hub=mk('case-hub-00',NOW-10,'198.51.100.20','bob')
+        rel_a=mk('case-rel-01',NOW-15,'198.51.100.20','carol')
+        rel_b=mk('case-rel-02',NOW-25,'198.51.100.21','bob')
+        snap={
+            'heartbeat':{'time':NOW-1,'response_mode':'observe','boot_id':'boot1','analysis_window':90,'queue_window':7200},
+            'response_worker':{'time':NOW-1,'status':'online'},
+            'sensor_health':{'time':NOW-1,'sources':[{'name':'Kernel audit','status':'LIVE'}],'audit':{'lost':0},'audit_spool':{'dropped':0}},
+            'cases':[hub,rel_a,rel_b,p2,p1],
+            'review_cases':[hub,p2],
+            'queue_available':True,'queue_counts':{'awaiting_analysis':2,'collecting':0},
+            'queue_rows':[
+                {'id':'case-hub-00','kind':'ssh_threshold','subject':'198.51.100.20','version':2,'queued_at':NOW-5,'boot_id':'boot1','reason':'BUDGET EXHAUSTED','actions':0},
+                {'id':'case-part-2','kind':'ssh_threshold','subject':'198.51.100.10','version':2,'queued_at':NOW-8,'boot_id':'boot1','reason':'COOLDOWN','actions':0},
+            ],
+            'observations':[],'responses':[],'response_history_status':'AVAILABLE','metrics':[],
+        }
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            saved=pathlib.Path(folder)/'snap.json';saved.write_text(json.dumps(snap))
+            master,slave=pty.openpty()
+            try:
+                proc=subprocess.Popen([sys.executable,script,'--data-file',str(saved),'--view','chain','--case','case-part-2','--width','118','--height','32'],stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+                os.close(slave);slave=-1
+                def drain(wait=0.35):
+                    chunks=[];deadline=time.monotonic()+wait
+                    while time.monotonic()<deadline:
+                        ready,_,_=select.select([master],[],[],max(0.02,deadline-time.monotonic()))
+                        if not ready:break
+                        try:data=os.read(master,65536)
+                        except OSError:break
+                        if not data:break
+                        chunks.append(data)
+                    return b''.join(chunks)
+                def send(keys,wait=0.35):
+                    os.write(master,keys);return drain(wait)
+                clean=lambda raw:ansi.sub(b'',raw)
+                first=clean(drain(0.6));self.assertIn(b'case-part-2',first);self.assertIn(b'[ prev part',first)
+                # [ jumps to parent part-1; ] jumps back to part-2; Bksp returns to part-1.
+                out=clean(send(b'['));self.assertIn(b'case-part-1',out);self.assertIn(b'] next part',out)
+                out=clean(send(b']'));self.assertIn(b'case-part-2',out)
+                out=clean(send(b'\x7f'));self.assertIn(b'case-part-1',out)
+                # Navigate to case-hub-00 (first case in chain via cases view), cycle R -> rel-01, Bksp, R -> rel-02.
+                send(b'3\r')
+                out=clean(send(b'R'));self.assertIn(b'case-rel-01',out);self.assertIn(b'related 1 of 2',out)
+                send(b'\x7f')
+                out=clean(send(b'R'));self.assertIn(b'case-rel-02',out);self.assertIn(b'related 2 of 2',out)
+                send(b'\x7f')
+                # Review [7] and Queue [8] text filtering.
+                send(b'7');out=clean(send(b'/case-part-2\r'));self.assertIn(b'Shown:',out);self.assertIn(b'case-part-2',out)
+                send(b'\x1b')
+                send(b'8');out=clean(send(b'/COOLDOWN\r'));self.assertIn(b'Shown',out);self.assertIn(b'COOLDOWN',out)
+                send(b'\x1b');send(b'q',wait=0.4)
+                deadline=time.monotonic()+5
+                while proc.poll() is None and time.monotonic()<deadline:drain(0.1)
+                _,errors=proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode,0);self.assertEqual(errors,b'')
+            finally:
+                if 'proc' in locals() and proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+                if slave>=0:os.close(slave)
+                os.close(master)
+
 if __name__=='__main__':unittest.main()

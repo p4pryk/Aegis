@@ -27,7 +27,7 @@ class ResponseView(unittest.TestCase):
         data={'responses':[self.row(target_override='unused',error='\x1b[2J bad',last_state='refused')]*10}
         for mode in ('responses','review'):
             for width,height in ((120,40),(60,24),(31,11)):
-                a=console.render(data,width,height,mode=mode);b=console.render(data,width,height,mode=mode,offset=6)
+                a=console.render(data,width,height,mode=mode,now=1000);b=console.render(data,width,height,mode=mode,offset=6,now=1000)
                 self.assertEqual(len(a),height);self.assertEqual(a[:6],b[:6])
                 self.assertTrue(all(console.cells(line)<=width for line in a+b));self.assertNotIn('\x1b','\n'.join(a))
     def test_private_receipt_updates_public_history(self):
@@ -66,3 +66,25 @@ class ResponseView(unittest.TestCase):
             finally:os.umask(previous)
             self.assertEqual((pathlib.Path(directory)/'response-history').stat().st_mode&0o777,0o755)
             self.assertEqual(journal.root.stat().st_mode&0o777,0o700)
+
+    def test_review_shows_version_kind_and_supports_text_filtering(self):
+        data={
+            'response_history_status':'AVAILABLE',
+            'responses':[dict(self.row('contained'),id='1'*32,target='198.51.100.1'),dict(self.row('forward_uncertain'),id='2'*32,target='198.51.100.2',error='nftables timeout')],
+            'review_cases':[
+                {'id':'case-a','version':3,'kind':'host_change','status':'review_required','subject':'/etc/sudoers','updated_at':20,'evidence_json':'{}','review_details':'{"error":"manual check needed"}'},
+                {'id':'case-b','version':1,'kind':'ssh_threshold','status':'analysis_error','subject':'198.51.100.9','updated_at':10,'evidence_json':'{}','review_details':'{"error":"deadline exceeded"}'},
+            ],
+            'response_steps':[{'case_id':'case-a','action_json':'{"action":"block_ip"}','status':'executed','attempts':1,'result_json':'{"undo_receipt":"'+'1'*32+'"}'}],
+        }
+        full=response_view.history_lines(data,120,True)
+        self.assertIn('Case: case-a / v3 / Identity and permission changes','\n'.join(full))
+        self.assertEqual(full.total,3)
+        only=response_view.history_lines(data,120,True,query='deadline')
+        self.assertEqual(only.total,3);self.assertEqual(len(only.items),1);self.assertEqual(only.items[0]['case_id'],'case-b')
+        none_rev=response_view.history_lines(data,120,True,query='no-such-match')
+        self.assertEqual(none_rev.items,[]);self.assertIn('No review items match the active filter','\n'.join(none_rev))
+        only_resp=response_view.history_lines(data,120,False,query='198.51.100.1')
+        self.assertEqual(only_resp.total,3);self.assertEqual(len(only_resp.items),1)
+        none_resp=response_view.history_lines(data,120,False,query='no-such-match')
+        self.assertIn('No response records match the active filter','\n'.join(none_resp))

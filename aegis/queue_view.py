@@ -13,15 +13,17 @@ def read(conn):
     except sqlite3.OperationalError:
         return dict(queue_rows=[],queue_counts={},queue_available=False)
 
-def lines(data,width,now,cursor=None):
+def lines(data,width,now,cursor=None,query=''):
     from console import wrapped
     from entities_view import Rows
-    out=Rows();out.items=[]
+    out=Rows();out.items=[];out.total=0;needle=str(query).strip().lower()
     def add(text,level='neutral'):out.extend(wrapped(text,width,level))
     if not data.get('queue_available'):
         add('Queue data unavailable; this recording may predate queue tracking.','warning');return out
-    counts=data.get('queue_counts',{});rows=data.get('queue_rows',[])
-    add(f"Collecting: {counts.get('collecting',0)} | Awaiting assessment: {counts.get('awaiting_analysis',0)} | Shown: {len(rows)} / maximum 256")
+    counts=data.get('queue_counts',{});all_rows=data.get('queue_rows',[]);out.total=len(all_rows)
+    rows=[r for r in all_rows if not needle or needle in ' '.join(str(r.get(k,'')) for k in ('id','kind','subject','reason','root_id')).lower()]
+    shown=f"{len(rows)} of {len(all_rows)} loaded" if needle else f"{len(rows)} / maximum 256"
+    add(f"Collecting: {counts.get('collecting',0)} | Awaiting assessment: {counts.get('awaiting_analysis',0)} | Shown: {shown}")
     add('Read-only / ordered by queue age / timing eligibility is not permission to act.','warning')
     overload=data.get('correlation_overload',{})
     if overload:
@@ -46,5 +48,6 @@ def lines(data,width,now,cursor=None):
             elif not row.get('actions'):add('REVIEW ONLY: no containment actions in the recorded policy.')
             else:add('Response time window open for '+str(max(0,int(heartbeat['analysis_window']-age)))+'s; model verdict and all executor checks still required.','warning')
         out.spans.append((start,len(out)));out.items.append({'case_id':row['id'],'copy':row['id']})
-    if not rows:add('No cases are currently awaiting assessment.')
+    if not rows:
+        add('No queued cases match the active filter (Esc clears).' if needle and all_rows else 'No cases are currently awaiting assessment.')
     return out

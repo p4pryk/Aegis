@@ -100,6 +100,7 @@ def maintain(engine, now=None):
 
 def export_case(database, identifier, output):
     db = sqlite3.connect(pathlib.Path(database).resolve().as_uri()+'?mode=ro', uri=True)
+    db.execute('PRAGMA query_only=ON')
     db.row_factory = sqlite3.Row
     try:
         db.execute('BEGIN')
@@ -113,6 +114,38 @@ def export_case(database, identifier, output):
         with os.fdopen(fd, 'w') as file:
             json.dump(result, file, indent=2)
             file.flush();os.fsync(file.fileno())
+    finally:
+        db.close()
+
+
+def list_reviews(database, limit=200):
+    """Read-only list of cases awaiting manual review, with exact version and pending-response flag."""
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError('Limit must be 1–1000')
+    db = sqlite3.connect(pathlib.Path(database).resolve().as_uri()+'?mode=ro', uri=True, timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute('PRAGMA query_only=ON')
+        placeholders = ','.join('?' for _ in REVIEW)
+        rows = db.execute(f"""SELECT c.id, c.version, c.status, c.kind, c.subject, c.updated_at,
+            (SELECT details_json FROM case_status_history h WHERE h.case_id=c.id AND h.status=c.status ORDER BY h.time DESC LIMIT 1) AS review_details,
+            EXISTS(SELECT 1 FROM response_steps s WHERE s.case_id=c.id AND s.status IN ('pending','running')) AS pending_response
+            FROM cases c WHERE c.status IN ({placeholders}) ORDER BY c.updated_at DESC LIMIT ?""", (*REVIEW, limit)).fetchall()
+        out = []
+        for row in rows:
+            reason = ''
+            try:
+                detail = json.loads(row['review_details']) if row['review_details'] else {}
+                if isinstance(detail, dict) and detail.get('error'):
+                    reason = re.sub(r'\b[0-9a-f]{32,}\b', '[redacted]', str(detail['error']), flags=re.I)
+            except (ValueError, TypeError):
+                pass
+            out.append({
+                'id': row['id'], 'version': row['version'], 'status': row['status'], 'kind': row['kind'],
+                'subject': re.sub(r'\b[0-9a-f]{32,}\b', '[redacted]', str(row['subject'] or ''), flags=re.I),
+                'updated_at': row['updated_at'], 'pending_response': bool(row['pending_response']), 'reason': reason,
+            })
+        return out
     finally:
         db.close()
 
@@ -168,6 +201,7 @@ def acknowledge_audit_parse(database, expected_count, reason):
 def audit_gap_history(database):
     db=sqlite3.connect(pathlib.Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)
     try:
+        db.execute('PRAGMA query_only=ON')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_gap_reviews'").fetchone():return []
         return [json.loads(row[0]) for row in db.execute('SELECT details_json FROM audit_gap_reviews ORDER BY rowid DESC LIMIT 100')]
     finally:db.close()
@@ -198,14 +232,16 @@ def acknowledge_audit_stream(database, expected_identity, expected_count, reason
 def audit_stream_history(database):
     db=sqlite3.connect(pathlib.Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)
     try:
+        db.execute('PRAGMA query_only=ON')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stream_gap_reviews'").fetchone():return []
         return [json.loads(row[0]) for row in db.execute('SELECT details_json FROM stream_gap_reviews ORDER BY rowid DESC LIMIT 100')]
     finally:db.close()
 
 
 if __name__ == '__main__':
-    parser=argparse.ArgumentParser(description='Export a case, record a review, or inspect audit gap history')
+    parser=argparse.ArgumentParser(description='Export a case, list/record reviews, or inspect audit gap history')
     parser.add_argument('case_id',nargs='?');parser.add_argument('--output')
+    parser.add_argument('--list-reviews',action='store_true');parser.add_argument('--json',action='store_true')
     parser.add_argument('--resolve-review',action='store_true');parser.add_argument('--version',type=int);parser.add_argument('--reason')
     parser.add_argument('--ack-audit-parse',type=int,metavar='COUNT');parser.add_argument('--audit-gap-history',action='store_true')
     parser.add_argument('--database',default='/var/lib/defense-agent/incidents.db')
@@ -213,16 +249,25 @@ if __name__ == '__main__':
     parser.add_argument('--spool-database',default='/var/lib/defense-agent-audit/inbox.db')
     args=parser.parse_args()
     stream_requested=args.ack_audit_stream is not None or args.spool_identity is not None or args.audit_stream_history
-    if not stream_requested and args.resolve_review and args.case_id and not args.output and args.version is not None and args.reason and args.ack_audit_parse is None and not args.audit_gap_history:
+    if not stream_requested and args.list_reviews and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+        items=list_reviews(args.database)
+        if args.json:print(json.dumps(items,indent=2))
+        elif not items:print('No cases currently require review.')
+        else:
+            for item in items:
+                blocked=' [PENDING RESPONSE]' if item['pending_response'] else ''
+                extra=' — '+item['reason'] if item['reason'] else ''
+                print(f"{item['id']} v{item['version']} [{item['status'].upper()}] {item['kind']} ({item['subject']}){blocked}{extra}")
+    elif not stream_requested and not args.list_reviews and args.resolve_review and args.case_id and not args.output and args.version is not None and args.reason and args.ack_audit_parse is None and not args.audit_gap_history:
         resolve_review(args.database,args.case_id,args.version,args.reason);print('Review recorded; no response or rollback was performed.')
-    elif not stream_requested and args.output and args.case_id and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not stream_requested and not args.list_reviews and args.output and args.case_id and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
         export_case(args.database,args.case_id,args.output)
-    elif not stream_requested and args.ack_audit_parse is not None and args.reason and not args.case_id and not args.output and not args.resolve_review and args.version is None and not args.audit_gap_history:
+    elif not stream_requested and not args.list_reviews and args.ack_audit_parse is not None and args.reason and not args.case_id and not args.output and not args.resolve_review and args.version is None and not args.audit_gap_history:
         acknowledge_audit_parse(args.database,args.ack_audit_parse,args.reason);print('Audit gap review recorded; lost records were not recovered.')
-    elif not stream_requested and args.audit_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None:
+    elif not stream_requested and not args.list_reviews and args.audit_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None:
         print(json.dumps(audit_gap_history(args.database),indent=2))
-    elif args.ack_audit_stream is not None and args.spool_identity and args.reason and not args.audit_stream_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not args.list_reviews and args.ack_audit_stream is not None and args.spool_identity and args.reason and not args.audit_stream_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
         acknowledge_audit_stream(args.spool_database,args.spool_identity,args.ack_audit_stream,args.reason);print('Audit stream gap review recorded; lost records were not recovered.')
-    elif args.audit_stream_history and args.ack_audit_stream is None and args.spool_identity is None and args.reason is None and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not args.list_reviews and args.audit_stream_history and args.ack_audit_stream is None and args.spool_identity is None and args.reason is None and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
         print(json.dumps(audit_stream_history(args.spool_database),indent=2))
     else:parser.error('Choose one export, review or audit-gap operation; run --help for options')
