@@ -127,7 +127,9 @@ def health_check_details(data,now,error=None):
     try:audit_lost=int(audit.get('lost',0))>0
     except (TypeError,ValueError):audit_lost=False
     if audit_lost or spool.get('dropped',0) or audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending'):reasons.append('audit records lost or rejected')
-    journal_drops=sum(health[k]['dropped_events'] for k in ('journal','journal_context') if isinstance(health.get(k),dict) and type(health[k].get('dropped_events')) is int and health[k]['dropped_events']>0)
+    from monitoring import journal_gap_status
+    journal_drops=sum(health[k]['dropped_events'] for k,ack in (('journal','journal_loss_ack_ssh'),('journal_context','journal_loss_ack_journal_context'))
+                      if isinstance(health.get(k),dict) and type(health[k].get('dropped_events')) is int and health[k]['dropped_events']>0 and journal_gap_status(health[k],data.get(ack))[1])
     if journal_drops:reasons.append(f'{journal_drops} journal event{"s" if journal_drops!=1 else ""} dropped')
     if data.get('correlation_overload'):reasons.append('case enrollment refused')
     if reasons:
@@ -537,10 +539,12 @@ def help_lines(width):
 # Footer hints: the keys that act on the current view first, then general ones that are dropped when the row is too narrow.
 VIEW_KEYS={'events':(('↑↓','select'),('↵','fields'),('y','copy')),'cases':(('↑↓','select'),('↵','chain'),('x','pin'),('y','copy'),('s','sort')),
            'entities':(('↑↓','select'),('↵','filter cases'),('s','type'),('y','copy')),'chain':(('n/p','case'),('j/k','scroll'),('y','copy')),
-           'responses':(('↑↓','select'),('↵','chain'),('y','copy')),'review':(('↑↓','select'),('↵','chain'),('y','copy')),
+           'responses':(('↑↓','select'),('↵','chain'),('d','detail'),('y','copy')),'review':(('↑↓','select'),('↵','chain'),('y','copy')),
            'queue':(('↑↓','select'),('↵','chain'),('y','copy')),'changes':(('↑↓','select'),('↵','open'),('y','copy'),('C','baseline'),('Esc','close')),
            'timeline':(('n/p','lane'),('↵','chain'),('y','copy'),('j/k','scroll'),('Esc','close')),
-           'event':(('j/k','scroll'),('f','filter cases'),('o','open case'),('y','copy'),('Esc','close')),'overlay':(('j/k','scroll'),('Esc','close'))}
+           'event':(('j/k','scroll'),('f','filter cases'),('o','open case'),('y','copy'),('Esc','close')),
+           'receipt':(('j/k','scroll'),('o','open case'),('y','copy cmd'),('Esc','close')),
+           'overlay':(('j/k','scroll'),('Esc','close'))}
 EXTRA_KEYS=(('/','filter'),('c','changes'),('T','timeline'),('f','severity'),('t','theme'),('⇥','next'))
 KEYS=(('0-9','views'),)+tuple(k for group in VIEW_KEYS.values() for k in group)+EXTRA_KEYS+(('?','help'),('q','quit'))
 
@@ -548,7 +552,7 @@ def footer_keys(width,mode='both',note='',can_back=False,has_related=False,has_p
     view_keys=list(VIEW_KEYS.get(mode,(('j/k','scroll'),)))
     if mode=='chain' and has_parts:view_keys.insert(1,('[/]','part'))
     if mode=='chain' and has_related:view_keys.insert(1,('R','related'))
-    fixed=[('0-9','views')]+([('Bksp','back')] if can_back and mode not in ('overlay','changes','timeline','event') else [])+view_keys
+    fixed=[('0-9','views')]+([('Bksp','back')] if can_back and mode not in ('overlay','changes','timeline','event','receipt') else [])+view_keys
     tail=[('?','help'),('q','quit')];extras=list(EXTRA_KEYS)
     size=lambda items:sum(cells(key)+cells(label)+5 for key,label in items)
     room=width-(cells(note)+2 if note else 0)
@@ -611,6 +615,10 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         naming=event_naming_cases(data,detail or {})
         hint='   f filter cases · o open case · y copy · Esc closes' if naming else '   f filter cases · y copy · Esc closes'
         pane('EVENT · recorded observation',event_detail(data,detail or {},inner),[seg([(' One observation from the event stream','dim'),(hint,'dim')],width)])
+    elif overlay=='receipt':
+        from response_view import receipt_detail
+        pane('RECEIPT · recorded containment outcome',receipt_detail(data,detail or {},inner),
+             [seg([(' Public receipt projection (read-only)','dim'),('   o open case · y copy rollback cmd · Esc closes','dim')],width)])
     elif overlay:pane('HELP',help_lines(inner))
     elif mode=='both':
         top=tiles(data,width,now,history) if height>=28 and width>=76 else []
@@ -703,7 +711,7 @@ def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None
         spans=list(body.spans)
     lines=lines[:max(0,height-2)]
     lines+=[Line(' '*width)]*(max(0,height-2)-len(lines))
-    footer_mode=overlay if overlay in ('changes','timeline','event') else ('overlay' if overlay else mode)
+    footer_mode=overlay if overlay in ('changes','timeline','event','receipt') else ('overlay' if overlay else mode)
     lines+=footer(width,prompt,note or ('theme '+theme if theme else ''),footer_mode,can_back=can_back,has_related=has_related,has_parts=has_parts)
     frame=Frame(clip(line,width) for line in lines[:height]);frame.offset=applied;frame.extent=extent
     if query and not overlay and mode in ('both','events','cases','entities','queue','responses','review'):
@@ -726,7 +734,7 @@ def read_snapshot(database,case_id=None):
             cases.extend(dict(r) for r in conn.execute('SELECT * FROM cases WHERE id=?',(case_id,)))
         events=[dict(r) for r in conn.execute('SELECT * FROM observations ORDER BY rowid DESC LIMIT 60')]
         metrics=[dict(r) for r in conn.execute('SELECT * FROM sensor_metrics')]
-        states={r['key']:json.loads(r['value']) for r in conn.execute("SELECT * FROM state WHERE key IN ('heartbeat','sensor_health','storage_health','response_worker','model_health','correlation_overload')")}
+        states={r['key']:json.loads(r['value']) for r in conn.execute("SELECT * FROM state WHERE key IN ('heartbeat','sensor_health','storage_health','response_worker','model_health','correlation_overload','journal_loss_ack_ssh','journal_loss_ack_journal_context')")}
         for case in cases:
             try:
                 queued=conn.execute('SELECT reason,queued_at FROM analysis_queue WHERE case_id=? AND version=?',(case['id'],case['version'])).fetchone()
@@ -828,6 +836,7 @@ def main():
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
     parser.add_argument('--export-cases',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as CSV and exit')
     parser.add_argument('--export-bundle',metavar='DIR',help='Write a private offline incident handoff bundle (JSON, Markdown, CSVs, HTML and SHA-256 manifest) into new directory DIR and exit')
+    parser.add_argument('--verify-bundle',metavar='DIR',help='Verify an exported incident handoff bundle against its SHA-256 manifest.json and exit 0 (valid) or 1 (invalid)')
     parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, responses, review, queue, --snapshot and CSV/HTML exports')
     parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot and CSV/HTML exports')
     parser.add_argument('--sort',choices=SORTS,default='recent',help='Sort order for Cases and --export-cases (recent, severity, evidence)')
@@ -840,10 +849,23 @@ def main():
     parser.add_argument('--timeline',action='store_true',help='With --snapshot, print the evidence of every loaded case on one time axis')
     parser.add_argument('--follow',action='store_true',help='No interface: print one line per recorded change (new case, assessment, collector, receipt) until interrupted')
     parser.add_argument('--interval',type=float,default=2.0,metavar='SECONDS',help='Polling interval for --follow (minimum 1)')
-    parser.add_argument('--json',action='store_true',help='JSON output for --check, --find, --compare with --snapshot, and --follow (one object per line)')
+    parser.add_argument('--json',action='store_true',help='JSON output for --check, --find, --verify-bundle, --compare with --snapshot, and --follow (one object per line)')
     parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
     parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
     args=parser.parse_args();data={};error=None;query_filter=safe(args.filter).replace('\n',' ').strip()
+    if args.verify_bundle:
+        from report_export import verify_bundle
+        report_data=verify_bundle(args.verify_bundle)
+        if args.json:print(json.dumps(report_data,indent=2))
+        elif report_data['valid']:print(f"BUNDLE VALID: {report_data['bundle']} ({report_data['checked']} files verified against manifest.json)")
+        else:
+            problems=[]
+            if report_data['missing']:problems.append('missing: '+', '.join(report_data['missing']))
+            if report_data['mismatch']:problems.append('mismatch: '+', '.join(report_data['mismatch']))
+            if report_data['unexpected']:problems.append('unexpected: '+', '.join(report_data['unexpected']))
+            if report_data['errors']:problems.extend(report_data['errors'])
+            print('BUNDLE INVALID: '+'; '.join(problems))
+        raise SystemExit(0 if report_data['valid'] else 1)
     def load(selected=None):
         if args.demo:
             from demo_data import snapshot
@@ -1090,11 +1112,20 @@ def main():
                     if naming:push_back();selected=naming[0]['id'];mode='chain';offset=0;overlay=False
                     else:toast='no loaded case names this subject';toast_until=time.monotonic()+3
                     continue
+                if overlay=='receipt' and key in (b'\r',b'\n',b'\x1b'):overlay=False;continue
+                if overlay=='receipt' and key==b'o':
+                    rid=(detail or {}).get('id')
+                    linked=next((s.get('case_id') for s in data.get('response_steps',[]) if (decoded(s.get('result_json'),{}) or {}).get('undo_receipt')==rid),None)
+                    if linked:push_back();selected=linked;mode='chain';offset=0;overlay=False
+                    else:toast='no linked case in loaded snapshot';toast_until=time.monotonic()+3
+                    continue
                 if key==b'\x1b' and overlay:overlay=False;continue
                 if key==b'\x1b':query='';severity=None
                 if key in (b'\x7f',b'\x08') and not overlay and back_stack:
                     mode,cursor,offset,query,severity,entity_type,sort,selected=back_stack.pop();continue
                 if key==b'T':overlay=False if overlay=='timeline' else 'timeline';overlay_offset=0;overlay_cursor=0
+                if key==b'd' and not overlay and mode in ('responses','review') and isinstance(lines.picked,dict) and lines.picked.get('receipt'):
+                    detail=lines.picked['receipt'];overlay='receipt';overlay_offset=0;continue
                 if key==b'x' and mode=='cases' and not overlay and lines.picked:
                     pins.symmetric_difference_update({lines.picked});toast=('pinned ' if lines.picked in pins else 'unpinned ')+str(lines.picked)[:12];toast_until=time.monotonic()+3
                     # Keep the selection on the case that just moved.
@@ -1103,6 +1134,12 @@ def main():
                 if key==b'y':
                     value=None
                     if overlay=='event' and isinstance(detail,dict):value=detail.get('subject')
+                    elif overlay=='receipt' and isinstance(detail,dict):
+                        rid=str(detail.get('id') or '')
+                        if re.fullmatch(r'[a-f0-9]{24,32}',rid):
+                            op='plan' if detail.get('eligible') and detail.get('state')=='contained' else 'show'
+                            value=f'sudo python3 /opt/defense-agent/rollback.py {op} {rid}'
+                        else:value=rid
                     elif overlay=='changes' and isinstance(lines.picked,dict):value=lines.picked.get('case') or lines.picked.get('entity')
                     elif overlay=='timeline':value=lines.picked
                     elif not overlay:
@@ -1136,6 +1173,7 @@ def main():
                         elif mode=='entities':push_back();query=lines.picked[:48];mode='cases';cursor=0;offset=0
                         elif mode in ('responses','review','queue') and isinstance(lines.picked,dict):
                             if lines.picked.get('case_id'):push_back();selected=lines.picked['case_id'];mode='chain';offset=0
+                            elif lines.picked.get('receipt'):detail=lines.picked['receipt'];overlay='receipt';overlay_offset=0
                             else:toast='no linked case in loaded snapshot';toast_until=time.monotonic()+3
                 if action in ('next','previous'):mode=modes[(modes.index(mode)+(1 if action=='next' else -1))%len(modes)];offset=0;cursor=0;overlay=False
                 if mode=='chain' and not selected:selected=latest()

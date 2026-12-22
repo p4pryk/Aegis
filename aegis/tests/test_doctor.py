@@ -103,3 +103,22 @@ class Doctor(unittest.TestCase):
         self.assertEqual(by_name['Parse errors']['status'],'WARN')
         self.assertEqual(by_name['Review queue']['status'],'WARN')
         self.assertIn('1 case(s)',by_name['Review queue']['detail'])
+
+    def test_config_only_coverage_check_and_journal_ack_clearing(self):
+        # --config-only validates config + model config without requiring a database.
+        self.db.unlink()
+        cfg_only=doctor.diagnose(self.config,self.model,self.db,self.now,config_only=True)
+        self.assertTrue(cfg_only['healthy'])
+        self.assertEqual([c['name'] for c in cfg_only['checks']],['Configuration','Model configuration'])
+        # Recreate DB with acknowledged SSH journal gap + fresh coverage_check gaps.
+        self.put('heartbeat',{'time':self.now,'pid':123,'boot_id':'boot'})
+        self.put('model_health',{'time':self.now,'status':'IDLE'})
+        self.put('sensor_health',{'time':self.now,'sources':[{'name':'Kernel audit','status':'LIVE'},{'name':'SSH journal','status':'LIVE'}],
+                                  'journal':{'cursor_gap_at':self.now-5,'invalid_records':1,'dropped_events':0},
+                                  'coverage_check':{'time':self.now,'gaps':2,'rows':[{'name':'Nginx','status':'NEEDS CONFIG','evidence':'nginx.service'}]}})
+        self.put('journal_loss_ack_ssh',{'cursor_gap_at':self.now-5,'invalid_records':1,'dropped_events':0})
+        res=self.run_doctor();self.assertFalse(res['healthy'])
+        by_name={c['name']:c for c in res['checks']}
+        self.assertEqual(by_name['Collector']['status'],'OK')
+        self.assertEqual(by_name['Coverage']['status'],'WARN')
+        self.assertIn('2 coverage review item(s)',by_name['Coverage']['detail'])

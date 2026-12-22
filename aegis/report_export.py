@@ -88,6 +88,11 @@ def markdown(data, now, demo=False, case_id=None, baseline=None):
         out += ['', '## Recurring entities', '', '| Type | Entity | Observed | Cases | Worst level |', '| --- | --- | --- | --- | --- |']
         out += [f"| {e['type']} | {clean(e['value'])} | {e['events']} | {e['cases']} | {e['level']} |" for e in entities]
         out += ['', 'Entity counts are descriptive. A shared address or account is context, not proof of one actor.']
+        coverage = health.get('coverage_check') if isinstance(health, dict) else None
+        if isinstance(coverage, dict) and isinstance(coverage.get('rows'), list) and coverage['rows']:
+            out += ['', f"## Coverage check ({coverage.get('gaps', 0)} review items)", '', '| Check | Status | Evidence |', '| --- | --- | --- |']
+            out += [f"| {clean(row.get('name', ''))} | {clean(row.get('status', ''))} | {clean(row.get('evidence', ''))} |" for row in coverage['rows'][:40] if isinstance(row, dict)]
+            out += ['', 'Coverage check is metadata-only and does not prove event delivery or parser completeness.']
     if baseline is not None and not case_id:
         from compare_view import changes, taken
         found = changes(baseline, data); since = taken(baseline)
@@ -138,3 +143,74 @@ def write_bundle(directory, data, now, html_text, demo=False, case_id=None, base
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
+
+
+def verify_bundle(directory):
+    """Read-only integrity check of an exported incident bundle against its manifest.json."""
+    import hashlib, json, os, pathlib, stat
+    target = pathlib.Path(directory)
+    result = {'bundle': str(target), 'schema': None, 'valid': False, 'checked': 0, 'missing': [], 'mismatch': [], 'unexpected': [], 'errors': []}
+    try:
+        info = os.lstat(target)
+    except OSError as exc:
+        result['errors'].append('Bundle directory unreadable: '+str(exc))
+        return result
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        result['errors'].append('Bundle path is not a regular directory')
+        return result
+    manifest_path = target / 'manifest.json'
+    try:
+        fd = os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+            minfo = os.fstat(stream.fileno())
+            if not stat.S_ISREG(minfo.st_mode) or minfo.st_size > 1048576:
+                raise ValueError('Unsafe or oversized manifest.json')
+            manifest = json.load(stream)
+    except (OSError, ValueError) as exc:
+        result['errors'].append('Manifest unreadable or invalid: '+str(exc))
+        return result
+    if not isinstance(manifest, dict) or manifest.get('schema') != 'aegis-bundle-v1' or not isinstance(manifest.get('files'), dict):
+        result['errors'].append('Unsupported or invalid bundle manifest schema')
+        return result
+    result['schema'] = manifest['schema']
+    expected_names = set()
+    for name, meta in sorted(manifest['files'].items()):
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', name) or name in ('.', '..', 'manifest.json'):
+            result['errors'].append('Invalid manifest entry name: '+str(name))
+            continue
+        if not isinstance(meta, dict) or type(meta.get('bytes')) is not int or not isinstance(meta.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', meta['sha256']):
+            result['errors'].append('Invalid manifest metadata for '+name)
+            continue
+        expected_names.add(name)
+        item = target / name
+        try:
+            fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            result['missing'].append(name)
+            continue
+        except OSError as exc:
+            result['errors'].append(name+': '+str(exc))
+            continue
+        try:
+            with os.fdopen(fd, 'rb') as stream:
+                sinfo = os.fstat(stream.fileno())
+                if not stat.S_ISREG(sinfo.st_mode):
+                    result['errors'].append(name+': not a regular file')
+                    continue
+                raw = stream.read()
+        except OSError as exc:
+            result['errors'].append(name+': '+str(exc))
+            continue
+        result['checked'] += 1
+        if len(raw) != meta['bytes'] or hashlib.sha256(raw).hexdigest() != meta['sha256']:
+            result['mismatch'].append(name)
+    try:
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if entry.name != 'manifest.json' and entry.name not in expected_names:
+                    result['unexpected'].append(entry.name)
+    except OSError as exc:
+        result['errors'].append('Cannot scan bundle directory: '+str(exc))
+    result['unexpected'].sort()
+    result['valid'] = not (result['missing'] or result['mismatch'] or result['unexpected'] or result['errors'])
+    return result

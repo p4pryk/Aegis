@@ -29,6 +29,23 @@ def metadata(path):
     except FileNotFoundError:return {'kind':'missing'}
     except OSError:return {'kind':'unknown'}
 
+def parse_watch_rule(line):
+    args=shlex.split(line)
+    path=perms=key=None
+    if '-w' in args:path=args[args.index('-w')+1]
+    if '-p' in args:perms=args[args.index('-p')+1]
+    if '-k' in args:key=args[args.index('-k')+1]
+    i=0
+    while i<len(args):
+        if args[i]=='-F' and i+1<len(args):
+            field=args[i+1]
+            if field.startswith('path=') or field.startswith('dir='):path=field.split('=',1)[1]
+            elif field.startswith('perm='):perms=field.split('=',1)[1]
+            elif field.startswith('key='):key=field.split('=',1)[1]
+            i+=2;continue
+        i+=1
+    return (path,perms,key) if path and perms and key else None
+
 def inventory():
     units=tuple(dict.fromkeys(u for _,names,_,_ in CATALOG for u in names))
     raw=command(['systemctl','show','--no-pager','--property=Id,LoadState,ActiveState',*units])
@@ -45,9 +62,9 @@ def inventory():
         shell_watches={path:False for path in SHELL_WATCHES}
         try:
             for line in rules.splitlines():
-                args=shlex.split(line)
-                if '-w' not in args or '-p' not in args or '-k' not in args:continue
-                path=args[args.index('-w')+1];perms=args[args.index('-p')+1];key=args[args.index('-k')+1]
+                parsed=parse_watch_rule(line)
+                if not parsed:continue
+                path,perms,key=parsed
                 if path in watches and key=='aegis_identity' and set('wa')<=set(perms):watches[path]=True
                 if path in shell_watches and key=='aegis_persistence' and set('wa')<=set(perms):shell_watches[path]=True
         except (ValueError,IndexError):watches=None;shell_watches=None

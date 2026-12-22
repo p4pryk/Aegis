@@ -413,6 +413,35 @@ class Operations(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'symlink'):
             agent.write_json_atomic(health_path,{'ok':False})
 
+    def test_journal_gap_ack_history_and_maintenance_edge_cases(self):
+        # Missing ai_results_dir does not crash maintain().
+        missing=pathlib.Path(self.tmp.name)/'no-ai-dir'
+        self.engine.c['ai_results_dir']=str(missing)
+        state=maintenance.maintain(self.engine)
+        self.assertEqual(state['deleted_model_files'],0)
+        # export_case rejects invalid IDs.
+        with self.assertRaisesRegex(ValueError,'Invalid case ID'):
+            maintenance.export_case(self.store.path,'../bad',pathlib.Path(self.tmp.name)/'x.json')
+        # Auditable journal gap acknowledgement & history.
+        self.store.state('journal_loss_ssh',{'cursor_gap_at':1234.5,'invalid_records':2})
+        self.store.state('sensor_health',{'journal':{'cursor_gap_at':1234.5,'invalid_records':2,'dropped_events':1}})
+        with patch.object(maintenance.os,'geteuid',return_value=1000):
+            with self.assertRaises(PermissionError):
+                maintenance.acknowledge_journal_gap(self.store.path,'ssh','Reviewed')
+        with patch.object(maintenance.os,'geteuid',return_value=0):
+            maintenance.acknowledge_journal_gap(self.store.path,'ssh','Journald rotated during maintenance')
+            with self.assertRaisesRegex(ValueError,'already reviewed'):
+                maintenance.acknowledge_journal_gap(self.store.path,'ssh','Duplicate')
+        history=maintenance.journal_gap_history(self.store.path)
+        self.assertEqual(len(history),1)
+        self.assertEqual(history[0]['source'],'ssh');self.assertEqual(history[0]['cursor_gap_at'],1234.5)
+        self.assertEqual(history[0]['invalid_records'],2);self.assertEqual(history[0]['dropped_events'],1)
+        ack=self.store.state('journal_loss_ack_ssh')
+        self.assertEqual(monitoring.journal_gap_status({'cursor_gap_at':1234.5,'invalid_records':2,'dropped_events':1},ack),(True,False))
+        # A newer gap or another dropped event immediately re-triggers unresolved=True.
+        self.assertEqual(monitoring.journal_gap_status({'cursor_gap_at':1234.5,'invalid_records':2,'dropped_events':2},ack),(True,True))
+        self.assertEqual(monitoring.journal_gap_status({'cursor_gap_at':1300.0,'invalid_records':2,'dropped_events':1},ack),(True,True))
+
 
 class AsyncEnrollment(unittest.TestCase):
     setUp=fixtures.Correlation.setUp

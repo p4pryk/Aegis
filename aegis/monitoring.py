@@ -78,6 +78,28 @@ def audit_stream_counts(health):
     return total,reviewed,reviewed!=total
 
 
+def journal_gap_status(health, acknowledgement):
+    """Return (has_gap, unresolved); malformed state or any newer gap never clears a warning."""
+    if not isinstance(health, dict):
+        return False, False
+    gap_at = health.get('cursor_gap_at')
+    invalid = health.get('invalid_records', 0)
+    dropped = health.get('dropped_events', 0)
+    if (gap_at is not None and (type(gap_at) not in (int, float) or gap_at < 0)) or type(invalid) is not int or invalid < 0 or type(dropped) is not int or dropped < 0:
+        return True, True
+    has_gap = bool(gap_at) or invalid > 0 or dropped > 0
+    if not has_gap:
+        return False, False
+    if not isinstance(acknowledgement, dict):
+        return True, True
+    ack_gap = acknowledgement.get('cursor_gap_at')
+    ack_invalid = acknowledgement.get('invalid_records', 0)
+    ack_dropped = acknowledgement.get('dropped_events', 0)
+    if (bool(gap_at) and ack_gap != gap_at) or type(ack_invalid) is not int or ack_invalid != invalid or type(ack_dropped) is not int or ack_dropped != dropped:
+        return True, True
+    return True, False
+
+
 def source_states(engine,spool,journals,pending,now,kernel_status=None):
     import json
     from journal_stream import arguments
@@ -105,7 +127,9 @@ def source_states(engine,spool,journals,pending,now,kernel_status=None):
         h=journals[key];count,age=pending.get(key,(0,0))
         enabled=arguments(key,engine.c) is not None
         alive=h.get('start_ticks') is not None and h.get('connected') and process_state(h.get('pid'),h.get('start_ticks'))=='running' and journal_active
-        add(name,enabled,alive,h.get('last_received_at'),count,age,bool(h.get('cursor_gap_at') or h.get('invalid_records')), 'Journal reader stopped or unavailable',issue=f"Cursor gap: {'recorded' if h.get('cursor_gap_at') else 'none'}; invalid records: {h.get('invalid_records',0)}")
+        has_gap,gap_unresolved=journal_gap_status(h,engine.store.state('journal_loss_ack_'+key))
+        add(name,enabled,alive,h.get('last_received_at'),count,age,gap_unresolved, 'Journal reader stopped or unavailable',issue=f"Cursor gap: {'recorded' if h.get('cursor_gap_at') else 'none'}; invalid records: {h.get('invalid_records',0)}")
+        sources[-1].update(journal_gap_reviewed=bool(has_gap and not gap_unresolved))
     h=getattr(engine,'app_health',{})
     # The bundled application's broker is the producer of the trusted JSONL file.
     producer_ok=all(service_active(unit) for unit in ('aegis-target-broker.service','aegis-target.service')) if engine.c.get('application_enabled',False) else False

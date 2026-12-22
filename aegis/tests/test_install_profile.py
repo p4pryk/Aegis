@@ -31,3 +31,14 @@ class InstallProfile(unittest.TestCase):
         result=self.migrate({'application_units':['custom.service'],'application_enabled':True},False)
         self.assertTrue(result['application_enabled'])
         self.assertEqual(result['application_units'],['custom.service'])
+
+    def test_install_manifest_covers_all_runtime_python_modules(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/'install.sh').read_text()
+        line=next(l for l in script.splitlines() if l.startswith('for name in '))
+        installed=set(line.split('for name in ',1)[1].split(';',1)[0].split())
+        # Live VM test scripts, lab-only utilities, and demo-only target are intentionally excluded from default install.
+        excluded={'vulnerable_app.py','evaluate_model.py','lab_cleanup.py'}
+        runtime={p.name for p in root.glob('*.py') if not p.name.startswith('live-') and p.name not in excluded}
+        self.assertEqual(runtime-installed,set(),'Missing runtime modules in install.sh')
+        self.assertEqual(installed-runtime,set(),'Unknown modules listed in install.sh')

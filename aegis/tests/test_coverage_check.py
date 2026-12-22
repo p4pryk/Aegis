@@ -113,4 +113,18 @@ class Coverage(unittest.TestCase):
         self.assertEqual(rows['Shell watch /etc/profile.d'],'WATCH PRESENT')
         self.assertEqual(rows['Shell watch /etc/profile'],'RULES MISSING')
 
+    def test_modern_auditctl_field_syntax_is_recognized(self):
+        rules='\n'.join((
+            '-a always,exit -S all -F path=/etc/ssh/sshd_config -F perm=wa -F key=aegis_identity',
+            '-a always,exit -S all -F dir=/etc/pam.d -F perm=rwa -F key=aegis_identity',
+            '-a always,exit -S all -F dir=/etc/profile.d -F perm=wa -k aegis_persistence',
+            '-a always,exit -S all -F path=/etc/profile -F perm=r -F key=aegis_persistence',
+        ))
+        with patch.object(coverage,'command',side_effect=['Id=sshd.service\nLoadState=loaded\nActiveState=active\n',rules]):
+            facts=coverage.inventory()
+        self.assertTrue(facts['identity_watches']['/etc/ssh/sshd_config'])
+        self.assertTrue(facts['identity_watches']['/etc/pam.d'])
+        self.assertTrue(facts['shell_watches']['/etc/profile.d'])
+        self.assertFalse(facts['shell_watches']['/etc/profile'])
+
 if __name__=='__main__':unittest.main()

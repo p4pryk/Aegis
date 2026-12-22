@@ -22,3 +22,12 @@ jobs:
         env:
           PYTHONPATH: aegis
         run: python -m unittest discover -s aegis/tests -q
+      - name: Run offline CLI smoke checks
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          python aegis/console.py --demo --export-bundle "$tmp/bundle" --width 110 --height 30
+          python aegis/console.py --verify-bundle "$tmp/bundle" --json
+          printf '{"response_mode":"observe","auto_access_logs":false}\n' > "$tmp/config.json"
+          printf '{"endpoint":"https://example.invalid","deployment":"ci-smoke"}\n' > "$tmp/ai.json"
+          python aegis/doctor.py --config "$tmp/config.json" --model-config "$tmp/ai.json" --config-only --json

@@ -163,6 +163,7 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests, UTC timestamp) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state (including storage, queue, review and audit stream-gap counts), collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case (including loaded `review_cases`). |
 | `--export-bundle DIR` | Create a new owner-only directory (`0700`, refusing existing paths/symlinks) containing a complete offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html`, plus `manifest.json` with SHA-256 checksums and filter metadata; all files `0600`) and exit. |
+| `--verify-bundle DIR` | Verify an exported incident handoff bundle offline against its `manifest.json` (checking file sizes, SHA-256 digests, missing files and unexpected extra files; supports `--json`), exiting `0` if intact or `1` otherwise. |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
 ```bash
@@ -308,9 +309,10 @@ For a local, read-only configuration and collector status check:
 ```bash
 sudo python3 /opt/defense-agent/doctor.py
 sudo python3 /opt/defense-agent/doctor.py --json
+python3 /opt/defense-agent/doctor.py --config /path/to/config.json --model-config /path/to/ai.json --config-only
 ```
 
-The diagnostic reads local configuration and health metadata without network calls or printing model settings. It reports missing or stale information as unknown. Exit code `0` means all checks are currently OK; `1` means at least one warning or unknown result. Model connectivity is not tested, and a quiet collector does not prove that an application emits logs.
+The diagnostic reads local configuration and health metadata without network calls or printing model settings (`--config-only` validates configuration files pre-deploy without opening the incident database). It reports missing or stale information as unknown. Exit code `0` means all checks are currently OK; `1` means at least one warning or unknown result. Model connectivity is not tested, and a quiet collector does not prove that an application emits logs. Recorded journal cursor/drop gaps can be acknowledged auditably with `sudo python3 /opt/defense-agent/maintenance.py --ack-journal-gap ssh|journal_context --reason "..."` (history: `--journal-gap-history`); any newer gap re-opens the warning automatically.
 
 ## Release candidate: Linux deployment contract
 
@@ -604,6 +606,17 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-22 — Modern auditctl parsing, cross-filesystem quarantine, bundle verification, journal-gap acknowledgement, pre-deploy doctor and receipt details
+
+- Support both legacy `-w`/`-p`/`-k` and modern normalized `-F path=/dir=/perm=/key=` `auditctl -l` watch rules in `coverage_check.py`.
+- Harden `persistence.py`: add `timeout=10` to `systemctl is-active` in `inactive()`, verify `QUARANTINE` directory ownership/mode/symlink safety, and add a safe atomic copy+verify+unlink fallback on `EXDEV` when `/etc` and `/var/lib/defense-agent/quarantine` reside on different filesystems.
+- Harden `maintenance.py` and `journal_stream.py`: guard `maintain()` against missing `ai_results_dir` and concurrent file removals, validate case IDs and clean up partial files on `export_case()` errors, cap single journal JSON lines (`128 KiB`), and pass the core shutdown flag so `journalctl` subprocesses terminate cleanly on `SIGTERM`/`SIGINT`.
+- Add offline incident bundle verification (`console.py --verify-bundle DIR [--json]`) checking SHA-256 digests, byte sizes, missing files and unexpected extra files against `manifest.json`.
+- Add auditable journal gap review (`maintenance.py --ack-journal-gap ssh|journal_context --reason "..."` and `--journal-gap-history`) with `monitoring.journal_gap_status()` honored across `source_states()`, `doctor.py` and `console.py --check` so reviewed gaps clear cleanly while any newer gap or drop immediately re-opens the warning.
+- Add pre-deploy `doctor.py --config-only`, surface fresh `coverage_check` warnings in `doctor.py` and include a metadata-only `## Coverage check` table in Markdown incident reports (`report_export.py`).
+- Add a read-only Receipt detail overlay (`d` or `Enter` on unlinked receipts in Responses `6`) showing recorded metadata, linked case (`o`) and copyable root-only `rollback.py` commands (`y`), and extend `.github/workflows/ci.yml` plus `test_install_profile.py` with `install.sh` manifest parity and offline CLI smoke checks.
+- Validated offline only: **500 unit tests** pass (9 root/Linux-only skips), plus `python3 -m compileall -q aegis`, `bash -n aegis/*.sh`, and offline CLI smoke checks (`--export-bundle`, `--verify-bundle`, `doctor.py --config-only`). Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-21 — Security boundary hardening, release integrity checks, rollback triage and offline incident bundles
 

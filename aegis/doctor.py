@@ -14,7 +14,7 @@ import monitoring
 import system_sources
 
 
-def diagnose(config_path,model_path,database_path,now=None):
+def diagnose(config_path,model_path,database_path,now=None,config_only=False):
     checks=[]
     config=None
     def add(name,status,detail):checks.append({'name':name,'status':status,'detail':detail})
@@ -37,11 +37,13 @@ def diagnose(config_path,model_path,database_path,now=None):
         add('Model configuration','WARN','Not configured; collection can continue without model assessments.')
     except (OSError,ValueError,TypeError,KeyError):
         add('Model configuration','UNKNOWN','Configuration unavailable or invalid; model access was not tested.')
+    if config_only:
+        return {'checks':checks,'healthy':all(check['status']=='OK' for check in checks),'scope':'Configuration files only; database, services and network were not checked.'}
     try:
         uri=pathlib.Path(database_path).resolve().as_uri()+'?mode=ro'
         with sqlite3.connect(uri,uri=True,timeout=2) as db:
             db.execute('PRAGMA query_only=ON')
-            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload','audit_parse_error','journal_parse_error')")}
+            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload','audit_parse_error','journal_parse_error','journal_loss_ack_ssh','journal_loss_ack_journal_context')")}
             try:
                 review_count=db.execute("SELECT count(*) FROM cases WHERE status IN ('analysis_error','defense_error','review_required')").fetchone()[0]
             except sqlite3.OperationalError:
@@ -68,13 +70,19 @@ def diagnose(config_path,model_path,database_path,now=None):
                 spool=health.get('audit_spool',{})
                 if isinstance(spool,dict) and (spool.get('dropped',0) or monitoring.audit_stream_counts(spool)[2] or spool.get('io_error_at') or spool.get('io_error_pending')):
                     if 'Kernel audit: GAP' not in unhealthy:unhealthy.append('Kernel audit: GAP')
-                for jkey,label in (('journal','SSH journal'),('journal_context','Journal context')):
+                for jkey,ack_key,label in (('journal','journal_loss_ack_ssh','SSH journal'),('journal_context','journal_loss_ack_journal_context','Journal context')):
                     jstate=health.get(jkey,{})
-                    if isinstance(jstate,dict) and (jstate.get('dropped_events',0) or jstate.get('cursor_gap_at')):
+                    if monitoring.journal_gap_status(jstate,states.get(ack_key))[1]:
                         marker=label+': GAP'
                         if marker not in unhealthy:unhealthy.append(marker)
                 if unhealthy:add('Collector','WARN','Review source health: '+', '.join(unhealthy)+'.')
                 else:add('Collector','OK','Enabled collectors report LIVE or QUIET. QUIET does not prove logs are emitted.')
+                cov=health.get('coverage_check')
+                if isinstance(cov,dict) and type(cov.get('time')) in (int,float) and 0<=now-cov['time']<120:
+                    if cov.get('error'):
+                        add('Coverage','WARN','Coverage inventory probe reported an error; inspect source coverage.')
+                    elif isinstance(cov.get('gaps'),int) and cov['gaps']>0:
+                        add('Coverage','WARN',f"{cov['gaps']} coverage review item(s) reported; inspect Source Health.")
         model=states.get('model_health',{});model_stamp=model.get('time',0);status=model.get('status')
         allowed=('ANALYZING','IDLE','WAITING FOR MODEL','BUDGET EXHAUSTED','RESPONSE BUDGET RESERVED','MODEL UNAVAILABLE','CLOCK SKEW')
         if type(model_stamp) in (int,float) and 0<=now-model_stamp<45 and status in allowed:add('Model worker','OK' if status in ('ANALYZING','IDLE') else 'WARN',status+'.')
@@ -108,8 +116,9 @@ def main():
     parser.add_argument('--config',default='/etc/defense-agent/config.json')
     parser.add_argument('--model-config',default='/etc/defense-agent/ai.json')
     parser.add_argument('--database',default='/var/lib/defense-agent/incidents.db')
+    parser.add_argument('--config-only',action='store_true',help='Validate configuration and model config without reading the incident database')
     parser.add_argument('--json',action='store_true');args=parser.parse_args()
-    result=diagnose(args.config,args.model_config,args.database)
+    result=diagnose(args.config,args.model_config,args.database,config_only=args.config_only)
     if args.json:print(json.dumps(result))
     else:
         print('AEGIS / LOCAL DIAGNOSTICS')

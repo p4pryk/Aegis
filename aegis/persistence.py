@@ -37,14 +37,49 @@ def fingerprint(path):
 
 def inactive(path):
     import subprocess
-    code=subprocess.run(['systemctl','is-active','--quiet',pathlib.Path(path).name]).returncode
+    code=subprocess.run(['systemctl','is-active','--quiet',pathlib.Path(path).name],timeout=10).returncode
     if code not in (3,4):raise RuntimeError('Service inactivity not verified')
+
+def move_to_quarantine(path,target,digest,identity):
+    import errno
+    try:
+        os.rename(path,target)
+        return
+    except OSError as exc:
+        if exc.errno!=errno.EXDEV:raise
+    fd_in=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd_in,'rb') as src:
+        info=os.fstat(src.fileno())
+        if (info.st_dev,info.st_ino)!=identity or not stat.S_ISREG(info.st_mode) or info.st_size>65536:
+            raise ValueError('Persistence identity changed')
+        payload=src.read(65537)
+    if len(payload)>65536 or hashlib.sha256(payload).hexdigest()!=digest:
+        raise ValueError('Persistence file changed during quarantine')
+    temp=target.parent/('.'+target.name+'.'+os.urandom(6).hex()+'.tmp')
+    fd_out=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        with os.fdopen(fd_out,'wb') as dst:
+            os.fchmod(dst.fileno(),0o600);dst.write(payload);dst.flush();os.fsync(dst.fileno())
+        os.replace(temp,target)
+        dfd=os.open(target.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
+    except BaseException:
+        try:os.unlink(temp)
+        except OSError:pass
+        raise
+    os.unlink(path)
 
 def quarantine(request):
     from agent import run
     if set(request)!={'action','path','sha256'} or not lab_path(request['path']):raise ValueError('Persistence target outside training scope')
     path=request['path'];digest=request['sha256']
-    backup=QUARANTINE;backup.mkdir(mode=0o700,exist_ok=True)
+    backup=QUARANTINE
+    if backup.is_symlink():raise ValueError('Unsafe quarantine directory')
+    backup.mkdir(mode=0o700,exist_ok=True)
+    binfo=backup.lstat()
+    if not stat.S_ISDIR(binfo.st_mode) or binfo.st_uid!=os.geteuid() or binfo.st_mode&0o077:
+        raise ValueError('Unsafe quarantine directory')
     target=backup/(pathlib.Path(path).name+'.'+digest)
     if not os.path.lexists(path):
         if fingerprint(target)[0]!=digest:raise ValueError('Quarantine backup does not match')
@@ -59,8 +94,8 @@ def quarantine(request):
         run(['systemctl','disable','--now',pathlib.Path(path).name])
     current=os.lstat(path)
     if (current.st_dev,current.st_ino)!=identity or fingerprint(path)[0]!=digest:raise ValueError('Persistence identity changed')
-    # Same filesystem on the lab VM. Preserve the evidence, do not delete it.
-    os.rename(path,target)
+    # Preserve the evidence, do not delete it; fall back safely if /etc and quarantine differ by filesystem.
+    move_to_quarantine(path,target,digest,identity)
     if scope(path)=='systemd':run(['systemctl','daemon-reload'])
     if os.path.lexists(path) or fingerprint(target)[0]!=digest:raise RuntimeError('Persistence quarantine not verified')
     if scope(path)=='systemd':inactive(path)

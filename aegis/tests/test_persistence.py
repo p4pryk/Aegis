@@ -108,4 +108,23 @@ class PersistenceTests(unittest.TestCase):
         for path in ['/root/.ssh/authorized_keys','/etc/crontab','/etc/cron.d/admin','/etc/systemd/system/sshd.service','/etc/cron.d/lab_aegis_../x']:
             self.assertFalse(persistence.lab_path(path))
             with self.assertRaises(ValueError):persistence.quarantine({'action':'quarantine_persistence','path':path,'sha256':self.digest})
+
+    def test_exdev_fallback_unsafe_quarantine_dir_and_inactive_timeout(self):
+        import errno,os,subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory);src=root/'lab_aegis_demo';payload=b'demo-job\n'
+            src.write_bytes(payload);digest=hashlib.sha256(payload).hexdigest()
+            qdir=root/'quarantine';qdir.mkdir(mode=0o700)
+            target=qdir/(src.name+'.'+digest);st=src.lstat()
+            with patch.object(persistence.os,'rename',side_effect=OSError(errno.EXDEV,'cross-device')):
+                persistence.move_to_quarantine(str(src),target,digest,(st.st_dev,st.st_ino))
+            self.assertFalse(src.exists());self.assertEqual(target.read_bytes(),payload)
+            self.assertEqual(target.stat().st_mode&0o777,0o600)
+            link=root/'qlink';link.symlink_to(qdir)
+            with patch.object(persistence,'QUARANTINE',link):
+                with self.assertRaisesRegex(ValueError,'Unsafe quarantine'):
+                    persistence.quarantine({'action':'quarantine_persistence','path':'/etc/cron.d/lab_aegis_demo','sha256':digest})
+        with patch('subprocess.run',return_value=subprocess.CompletedProcess([],3)) as mocked:
+            persistence.inactive('/etc/systemd/system/lab-aegis-test.service')
+            self.assertEqual(mocked.call_args.kwargs.get('timeout'),10)
 if __name__=='__main__':unittest.main()

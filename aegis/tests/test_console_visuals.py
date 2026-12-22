@@ -924,4 +924,62 @@ class ConsoleVisuals(unittest.TestCase):
             fifo=root/'pipe.json';os.mkfifo(fifo)
             with self.assertRaises(ValueError):console.read_json_file(fifo)
 
+    def test_verify_bundle_coverage_markdown_and_live_receipt_overlay(self):
+        import os,pty,re,select,time
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);bundle=root/'handoff'
+            done=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(bundle),'--width','110','--height','30'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0,done.stderr)
+            ok=subprocess.run([sys.executable,script,'--verify-bundle',str(bundle),'--json'],capture_output=True,text=True)
+            self.assertEqual(ok.returncode,0,ok.stderr)
+            payload=json.loads(ok.stdout);self.assertTrue(payload['valid']);self.assertEqual(payload['checked'],5)
+            # Unexpected extra file fails verification.
+            (bundle/'extra.txt').write_text('surprise')
+            bad_extra=subprocess.run([sys.executable,script,'--verify-bundle',str(bundle),'--json'],capture_output=True,text=True)
+            self.assertEqual(bad_extra.returncode,1);self.assertEqual(json.loads(bad_extra.stdout)['unexpected'],['extra.txt'])
+            (bundle/'extra.txt').unlink()
+            # Tampered artifact fails SHA-256 verification.
+            (bundle/'report.md').write_text('tampered')
+            bad_hash=subprocess.run([sys.executable,script,'--verify-bundle',str(bundle),'--json'],capture_output=True,text=True)
+            self.assertEqual(bad_hash.returncode,1);self.assertEqual(json.loads(bad_hash.stdout)['mismatch'],['report.md'])
+            # Markdown report includes Coverage check section when present.
+            snap=json.loads((bundle/'snapshot.json').read_text())
+            snap['sensor_health']['coverage_check']={'time':NOW,'gaps':1,'rows':[{'name':'Nginx','status':'NEEDS CONFIG','evidence':'nginx.service'}]}
+            md=report_export.markdown(snap,NOW)
+            self.assertIn('## Coverage check (1 review items)',md);self.assertIn('| Nginx | NEEDS CONFIG | nginx.service |',md)
+        # Live PTY: Responses (6) -> d opens Receipt detail overlay -> y copies rollback command -> Esc closes.
+        ansi=re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]')
+        master,slave=pty.openpty()
+        try:
+            proc=subprocess.Popen([sys.executable,script,'--demo','--width','110','--height','30'],stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+            os.close(slave);slave=-1
+            def drain(wait=0.35):
+                chunks=[];deadline=time.monotonic()+wait
+                while time.monotonic()<deadline:
+                    ready,_,_=select.select([master],[],[],max(0.02,deadline-time.monotonic()))
+                    if not ready:break
+                    try:data=os.read(master,65536)
+                    except OSError:break
+                    if not data:break
+                    chunks.append(data)
+                return b''.join(chunks)
+            def send(keys,wait=0.35):
+                os.write(master,keys);return drain(wait)
+            drain(0.6)
+            send(b'6')
+            out=ansi.sub(b'',send(b'd'))
+            self.assertIn(b'RECEIPT',out);self.assertIn(b'rollback.py',out)
+            copied=send(b'y')
+            self.assertIn(b'\x1b]52;c;',copied)
+            send(b'\x1b');send(b'q',wait=0.4)
+            deadline=time.monotonic()+5
+            while proc.poll() is None and time.monotonic()<deadline:drain(0.1)
+            _,errors=proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode,0);self.assertEqual(errors,b'')
+        finally:
+            if 'proc' in locals() and proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+            if slave>=0:os.close(slave)
+            os.close(master)
+
 if __name__=='__main__':unittest.main()

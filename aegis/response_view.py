@@ -71,7 +71,7 @@ def history_lines(data,width,review=False,cursor=None,query=''):
             lines+=wrapped('Next: inspect the receipt and current host state as root; do not retry blindly.',width)
         else:lines+=wrapped('Rollback: '+('plan required; eligibility is rechecked' if row.get('eligible') and state=='contained' else 'completed' if state=='restored' else 'not available'),width)
         lines.spans.append((start,len(lines)))
-        lines.items.append({'case_id':linked[0] if linked else None,'copy':row.get('id') or (linked[0] if linked else None)})
+        lines.items.append({'case_id':linked[0] if linked else None,'copy':row.get('id') or (linked[0] if linked else None),'receipt':row})
         lines.append('-'*width)
     if review:
         for case in data.get('review_cases',[]):
@@ -114,3 +114,39 @@ def history_lines(data,width,review=False,cursor=None,query=''):
         else:lines+=wrapped('No review items in the loaded records.' if review else 'No response receipts recorded.',width)
     lines+=wrapped('Read-only / recorded outcomes, not a live host-state check. IP expiry is not inferred. Rollback remains a separate root-only command.',width)
     return lines
+
+
+def receipt_detail(data, receipt, width):
+    """Read-only detail view of one public response receipt and its root rollback commands."""
+    from console import wrapped, decoded
+    if not isinstance(receipt, dict):
+        return wrapped('No receipt selected.', width, 'dim')
+    rid = str(receipt.get('id') or '--')
+    state = str(receipt.get('state') or 'unknown')
+    refused = receipt.get('last_state') == 'refused' and state != 'restored'
+    needs = state in ('prepared', 'forward_uncertain', 'undo_running', 'undo_uncertain') or refused
+    level = 'critical' if needs else 'defended' if state in ('contained', 'restored') else 'warning'
+    linked = [s.get('case_id') for s in data.get('response_steps', []) if (decoded(s.get('result_json'), {}) or {}).get('undo_receipt') == receipt.get('id')]
+    out = []
+    out += wrapped(f"Receipt: {rid}", width, 'strong')
+    out += wrapped(f"Action:  {receipt.get('action', 'unknown')} / {receipt.get('target') or 'restricted target'}", width, level)
+    out += wrapped(f"State:   {state}" + (' (last rollback refused)' if refused else ''), width, level)
+    out += wrapped(f"Created: {timestamp(receipt.get('time'))}   Updated: {timestamp(receipt.get('updated_at', receipt.get('time')))}", width)
+    out += wrapped(f"Eligible for rollback: {'yes (rechecked on plan)' if receipt.get('eligible') and state == 'contained' else 'already restored' if state == 'restored' else 'no'}", width)
+    if linked:
+        out += wrapped(f"Linked case: {linked[0]} (press o to open Incident Chain)", width, 'accent')
+    else:
+        out += wrapped('Linked case: none in loaded snapshot window', width, 'dim')
+    if receipt.get('error'):
+        out += wrapped('Recorded note: ' + re.sub(r'\b[0-9a-f]{32,}\b', '[redacted]', str(receipt['error']), flags=re.I), width, 'warning')
+    out += wrapped('', width)
+    out += wrapped('Root-only rollback commands (read-only console cannot execute them):', width, 'strong')
+    if re.fullmatch(r'[a-f0-9]{24,32}', rid):
+        out += wrapped(f"  sudo python3 /opt/defense-agent/rollback.py show {rid}", width)
+        if receipt.get('eligible') and state == 'contained':
+            out += wrapped(f"  sudo python3 /opt/defense-agent/rollback.py plan {rid}", width, 'accent')
+    else:
+        out += wrapped('  Receipt ID is not a valid hex identifier.', width, 'warning')
+    out += wrapped('', width)
+    out += wrapped('Public projection only. Private restore metadata and administrator reasons remain root-only.', width, 'dim')
+    return out

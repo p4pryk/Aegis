@@ -954,8 +954,8 @@ def serve_core(c):
     for key,source,target in (('journal','ssh',JOURNAL_HEALTH),('journal_context','journal_context',JOURNAL_CONTEXT_HEALTH)):
         bootstrap_loss(store,source,previous.get(key,{}))
         target.update(restore_health(store,source,previous.get(key,{})))
-    threading.Thread(target=reader,args=(events,'ssh',reader_config,checkpoints,JOURNAL_HEALTH),daemon=True).start()
-    threading.Thread(target=reader,args=(events,'journal_context',reader_config,checkpoints,JOURNAL_CONTEXT_HEALTH),daemon=True).start()
+    threading.Thread(target=reader,args=(events,'ssh',reader_config,checkpoints,JOURNAL_HEALTH,stop),daemon=True).start()
+    threading.Thread(target=reader,args=(events,'journal_context',reader_config,checkpoints,JOURNAL_CONTEXT_HEALTH,stop),daemon=True).start()
     last_health=0;last_audit_health=0;audit_health={}
     try:
         while not stop.is_set():

@@ -88,3 +88,17 @@ class ResponseView(unittest.TestCase):
         self.assertEqual(only_resp.total,3);self.assertEqual(len(only_resp.items),1)
         none_resp=response_view.history_lines(data,120,False,query='no-such-match')
         self.assertIn('No response records match the active filter','\n'.join(none_resp))
+
+    def test_receipt_detail_overlay_shows_rollback_commands_and_fits_bounds(self):
+        row=self.row('contained',error='note '+'f'*32)
+        data={'responses':[row],'response_steps':[{'case_id':'case-linked-1','result_json':json.dumps({'undo_receipt':row['id']})}]}
+        detail='\n'.join(response_view.receipt_detail(data,row,100))
+        self.assertIn('rollback.py show '+row['id'],detail)
+        self.assertIn('rollback.py plan '+row['id'],detail)
+        self.assertIn('case-linked-1',detail)
+        self.assertNotIn('f'*32,detail)
+        for width,height in ((110,30),(60,22),(32,12)):
+            frame=console.render(data,width,height,mode='responses',overlay='receipt',detail=row,now=1000)
+            self.assertEqual(len(frame),height)
+            self.assertTrue(all(console.cells(line)==width for line in frame))
+            self.assertNotIn('\x1b','\n'.join(frame))

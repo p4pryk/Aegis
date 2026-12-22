@@ -140,6 +140,31 @@ class JournalRecovery(unittest.TestCase):
         self.assertEqual(events.get_nowait()[1],self.record)
         self.assertEqual(health['invalid_records'],1)
 
+    def test_oversized_journal_line_and_clean_stop_shutdown(self):
+        import io
+        oversized = '{"MESSAGE":"' + ('A' * (journal_stream.MAX_JOURNAL_LINE_BYTES + 128)) + '"}\n'
+        valid = json.dumps(self.record) + '\n'
+        stream = io.StringIO(oversized + valid)
+        process = Mock(pid=999998, stdout=stream); process.wait.return_value = 0
+        process.__enter__ = Mock(return_value=process); process.__exit__ = Mock(return_value=False)
+        checkpoints = Mock(); checkpoints.cursor.return_value = None
+        health = {}; events = queue.Queue()
+        class Stop:
+            def __init__(self): self.done = False
+            def is_set(self): return self.done
+        stop = Stop()
+        def stop_on_sleep(_): stop.done = True
+        with patch.object(journal_stream.subprocess, 'Popen', return_value=process), patch.object(journal_stream.time, 'sleep', side_effect=stop_on_sleep):
+            journal_stream.reader(events, 'ssh', self.config, checkpoints, health, stop=stop)
+        self.assertEqual(health['invalid_records'], 1)
+        kind1, rec1 = events.get_nowait()
+        self.assertEqual((kind1, rec1['reason']), ('journal_loss', 'invalid_record'))
+        kind2, rec2 = events.get_nowait()
+        self.assertEqual((kind2, rec2), ('ssh', self.record))
+        # When stop is already set, reader exits immediately without spawning journalctl.
+        with patch.object(journal_stream.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            journal_stream.reader(events, 'ssh', self.config, checkpoints, health, stop=stop)
+
     def test_loss_marker_and_cursor_commit_atomically_and_restore_before_health_snapshot(self):
         checkpoints=journal_stream.Checkpoints(self.store)
         with self.assertRaises(RuntimeError):
