@@ -87,5 +87,39 @@ class ModelTransport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'size bound'):
                 ai_worker.analyze(self.row(),{'endpoint':'https://example.invalid','deployment':'fixture'})
 
+    def test_provider_agnostic_auth_modes_api_path_and_loopback_boundary(self):
+        from unittest.mock import MagicMock
+        ok_body=json.dumps({'choices':[{'message':{'content':json.dumps({'summary':'Local check','uncertainty':'None','next_step':'Monitor','attack':False,'confidence':0.1,'evidence_ids':[],'proposed_action_ids':[]})}}]}).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);tok=root/'api.token';tok.write_text('sk-private-key\n');tok.chmod(0o600)
+            reply=MagicMock();reply.__enter__.return_value.read.return_value=ok_body
+            cfg={'endpoint':'https://example.invalid','deployment':'local-model','auth_mode':'bearer_file','token_file':str(tok),'api_path':'/v1/chat/completions'}
+            with patch.object(ai_worker,'token',side_effect=AssertionError('IMDS must not be called')),patch.object(ai_worker,'open_model',return_value=reply) as send:
+                res=ai_worker.analyze(self.row(),cfg)
+            self.assertEqual(res['status'],'complete')
+            req=send.call_args.args[0]
+            self.assertEqual(req.full_url,'https://example.invalid/v1/chat/completions')
+            self.assertEqual(req.get_header('Authorization'),'Bearer sk-private-key')
+            # World-readable or symlink token files are rejected.
+            tok.chmod(0o644)
+            with self.assertRaisesRegex(ValueError,'Unsafe model token'):ai_worker.load_bearer_token(str(tok))
+            tok.chmod(0o600);link=root/'link.token';link.symlink_to(tok)
+            with self.assertRaises(OSError):ai_worker.load_bearer_token(str(link))
+        # Loopback HTTP + auth_mode=none is permitted only for loopback hosts.
+        loop_cfg={'endpoint':'http://127.0.0.1:11434','deployment':'llama3','auth_mode':'none','allow_loopback_http':True,'api_path':'/v1/chat/completions'}
+        reply=MagicMock();reply.__enter__.return_value.read.return_value=ok_body
+        with patch.object(ai_worker,'token',side_effect=AssertionError('IMDS must not be called')),patch.object(ai_worker,'open_model',return_value=reply) as send:
+            self.assertEqual(ai_worker.analyze(self.row(),loop_cfg)['status'],'complete')
+        self.assertIsNone(send.call_args.args[0].get_header('Authorization'))
+        # Non-loopback HTTP, remote auth_mode=none, and unsafe api_path are all rejected.
+        for bad in (
+            {'endpoint':'http://example.invalid','deployment':'m','allow_loopback_http':True},
+            {'endpoint':'https://example.invalid','deployment':'m','auth_mode':'none'},
+            {'endpoint':'https://example.invalid','deployment':'m','api_path':'/v1/../admin'},
+            {'endpoint':'https://example.invalid','deployment':'m','api_path':'v1/chat'},
+            {'endpoint':'https://example.invalid','deployment':'m','auth_mode':'bearer_file','token_file':'relative.token'},
+        ):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):ai_worker.model_endpoint(bad)
+
 
 if __name__=='__main__':unittest.main()

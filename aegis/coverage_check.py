@@ -9,9 +9,9 @@ SHELL_WATCHES=GLOBAL_STARTUP_FILES+GLOBAL_STARTUP_DIRS
 CATALOG=(
  ('Nginx',('nginx.service',),('/var/log/nginx/access.log','/var/log/nginx/error.log'),'Access logs can use the access adapter; error logs need a supported structured export.'),
  ('Apache',('apache2.service','httpd.service'),('/var/log/apache2/access.log','/var/log/httpd/access_log'),'Configure access files explicitly; custom virtual-host paths are not discovered.'),
- ('PostgreSQL',('postgresql.service',),('/var/log/postgresql',),'Native database audit/query logs need a supported JSONL export; service logs alone do not cover database activity.'),
- ('MySQL / MariaDB',('mysql.service','mysqld.service','mariadb.service'),('/var/log/mysql/error.log','/var/log/mysqld.log'),'Native database audit/query logs need a supported JSONL export; error logs do not prove query coverage.'),
- ('Redis',('redis.service','redis-server.service'),('/var/log/redis/redis-server.log',),'Native Redis logs need a supported JSONL export; command auditing is not inferred.'),
+ ('PostgreSQL',('postgresql.service',),('/var/log/postgresql',),'Auth/error logs can use the postgres adapter; full database audit/query logs need a supported JSONL export.'),
+ ('MySQL / MariaDB',('mysql.service','mysqld.service','mariadb.service'),('/var/log/mysql/error.log','/var/log/mysqld.log'),'Auth/error logs can use the mysql adapter; full database audit/query logs need a supported JSONL export.'),
+ ('Redis',('redis.service','redis-server.service'),('/var/log/redis/redis-server.log',),'Auth/ACL errors can use the redis adapter; full Redis command auditing needs a supported JSONL export.'),
  ('Container runtime',('docker.service','containerd.service','podman.service'),(), 'Container stdout, application audit and runtime events need explicit adapters/exports; host logs do not cover every container.'),
 )
 GAPS={'GAP','LAGGING','STALE','NEEDS CONFIG','PARTIAL','MISSING','UNSAFE','FORMAT REVIEW','DOWN','DISABLED','UNKNOWN','RULES MISSING'}

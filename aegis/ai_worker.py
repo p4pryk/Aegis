@@ -63,11 +63,36 @@ def load_worker_state(path,now):
     return state,json.dumps(state,sort_keys=True)
 
 
+LOOPBACK_HOSTS={'localhost','127.0.0.1','::1'}
+AUTH_MODES=('azure_imds','bearer_file','none')
+
+
 def token():
     url='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fcognitiveservices.azure.com%2F'
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(urllib.request.Request(url,headers={'Metadata':'true'}),timeout=5) as r:
         return read_bounded_json(r,32768)['access_token']
+
+
+def load_bearer_token(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'r',encoding='utf-8') as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size>4096 or info.st_uid not in (0,os.geteuid()) or info.st_mode&0o027:
+            raise ValueError('Unsafe model token file')
+        value=stream.read(4097).strip()
+    if not value or len(value)>4096 or any(ord(c)<33 or ord(c)==127 for c in value):
+        raise ValueError('Invalid bearer token')
+    return value
+
+
+def model_api_path(config):
+    value=config.get('api_path','/openai/v1/chat/completions')
+    if (not isinstance(value,str) or not value.startswith('/') or len(value)>256 or
+            '..' in value.split('/') or '?' in value or '#' in value or
+            any(ord(c)<33 or ord(c)==127 for c in value)):
+        raise ValueError('Invalid model api_path')
+    return value
 
 
 def model_endpoint(config):
@@ -78,12 +103,41 @@ def model_endpoint(config):
     try:port=parsed.port
     except ValueError:raise ValueError('Invalid model endpoint') from None
     host=parsed.hostname
-    if parsed.scheme!='https' or not host or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or (port is not None and not 1<=port<=65535):raise ValueError('Model endpoint must be HTTPS without credentials, query or fragment')
+    allow_loopback=config.get('allow_loopback_http',False)
+    if type(allow_loopback) is not bool:raise ValueError('allow_loopback_http must be boolean')
+    scheme_ok=parsed.scheme=='https' or (allow_loopback and parsed.scheme=='http' and isinstance(host,str) and host.lower() in LOOPBACK_HOSTS)
+    if not scheme_ok or not host or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or (port is not None and not 1<=port<=65535):raise ValueError('Model endpoint must be HTTPS without credentials, query or fragment')
     if not isinstance(deployment,str) or not deployment.strip() or len(deployment)>128:raise ValueError('Invalid model deployment')
     allowed=config.get('allowed_hosts',[host])
     if not isinstance(allowed,list) or not 1<=len(allowed)<=8 or any(not isinstance(h,str) or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',h) for h in allowed) or host.lower() not in {h.lower() for h in allowed}:
         raise ValueError('Model endpoint is outside the explicitly configured host scope')
+    model_api_path(config)
+    model_auth(config,host)
     return endpoint.rstrip('/')
+
+
+def model_auth(config,host=None):
+    mode=config.get('auth_mode','azure_imds')
+    if mode not in AUTH_MODES:raise ValueError('Invalid model auth_mode')
+    if mode=='none':
+        if host is None:host=urlsplit(config.get('endpoint','')).hostname
+        if not isinstance(host,str) or host.lower() not in LOOPBACK_HOSTS:
+            raise ValueError('auth_mode none is only permitted for loopback endpoints')
+    elif mode=='bearer_file':
+        path=config.get('token_file')
+        if not isinstance(path,str) or not path or len(path)>4096 or any(ord(c)<32 or ord(c)==127 for c in path):
+            raise ValueError('Invalid model token_file')
+        parsed=pathlib.PurePosixPath(path)
+        if not parsed.is_absolute() or '..' in parsed.parts:
+            raise ValueError('Model token_file must be absolute')
+    return mode
+
+
+def auth_headers(config):
+    mode=model_auth(config)
+    if mode=='none':return {}
+    if mode=='bearer_file':return {'Authorization':'Bearer '+load_bearer_token(config['token_file'])}
+    return {'Authorization':'Bearer '+token()}
 
 
 def model_database(config):
@@ -138,6 +192,7 @@ def local_authorized_analysis(row):
 
 def analyze(row,cfg):
     endpoint=model_endpoint(cfg)
+    api_path=model_api_path(cfg)
     raw=row['evidence_json'];evidence=json.loads(raw)
     # Bounded snapshots are built by root from normalized records without raw arguments/secrets.
     if len(raw.encode())>48000:raise ValueError('Snapshot exceeds bound')
@@ -146,7 +201,8 @@ def analyze(row,cfg):
     body={'model':cfg['deployment'],'messages':model_messages(row,evidence,catalog),'max_tokens':1400,'temperature':0,'response_format':{'type':'json_object'}}
     if cfg.get('reasoning_effort') is not None:
         body['reasoning_effort']=cfg['reasoning_effort'];body['max_completion_tokens']=body.pop('max_tokens');body.pop('temperature',None)
-    request=urllib.request.Request(endpoint+'/openai/v1/chat/completions',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+token(),'Content-Type':'application/json'})
+    headers={'Content-Type':'application/json',**auth_headers(cfg)}
+    request=urllib.request.Request(endpoint+api_path,data=json.dumps(body).encode(),headers=headers)
     started=time.time()
     with open_model(request) as r:result=read_bounded_json(r,MAX_MODEL_RESPONSE_BYTES)
     parsed=json.loads(result['choices'][0]['message']['content'])

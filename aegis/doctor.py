@@ -28,11 +28,12 @@ def diagnose(config_path,model_path,database_path,now=None,config_only=False):
         raw=pathlib.Path(model_path).read_text();model=json.loads(raw)
         if not isinstance(model,dict):raise ValueError('invalid')
         ai_worker.model_endpoint(model)
+        auth_mode=ai_worker.model_auth(model)
         ai_worker.limits(model)
         model_db=ai_worker.model_database(model)
         if config is not None and pathlib.PurePosixPath(model_db)!=pathlib.PurePosixPath(config['data_dir'])/'incidents.db':
             add('Model configuration','WARN','Model and collector database paths differ; assessments will not follow the collector.')
-        else:add('Model configuration','OK','Configured; connectivity and model access were not tested.')
+        else:add('Model configuration','OK',f'Configured ({auth_mode}); connectivity and model access were not tested.')
     except FileNotFoundError:
         add('Model configuration','WARN','Not configured; collection can continue without model assessments.')
     except (OSError,ValueError,TypeError,KeyError):
@@ -111,13 +112,55 @@ def diagnose(config_path,model_path,database_path,now=None,config_only=False):
     return {'checks':checks,'healthy':all(check['status']=='OK' for check in checks),'scope':'Local metadata only; no network or model connectivity check.'}
 
 
+def redact_value(value):
+    if isinstance(value,str):return re.sub(r'\b[0-9a-f]{32,}\b','[redacted]',value,flags=re.I)
+    if isinstance(value,list):return [redact_value(v) for v in value]
+    if isinstance(value,dict):return {str(k):redact_value(v) for k,v in value.items()}
+    return value
+
+
+def diff_defaults(config_path):
+    """Compare validated config.json against built-in agent.DEFAULTS without reading the database."""
+    config=agent.load_config(config_path)
+    differences=[]
+    for key in sorted(k for k in config if not k.startswith('_')):
+        default=agent.DEFAULTS.get(key)
+        if key not in agent.DEFAULTS or config[key]!=default:
+            differences.append({'key':key,'default':redact_value(default) if key in agent.DEFAULTS else None,'configured':redact_value(config[key]),'in_defaults':key in agent.DEFAULTS})
+    elevated=[]
+    if config.get('response_mode')=='enforce':elevated.append('response_mode=enforce (automatic containment enabled)')
+    for flag in ('lab_response_enabled','ssh_lab_users_enabled','trust_account_creators'):
+        if config.get(flag) is True:elevated.append(flag+'=true')
+    return {'config':str(config_path),'differences':differences,'elevated':elevated,'scope':'Local config.json compared against built-in agent.DEFAULTS.'}
+
+
 def main():
     parser=argparse.ArgumentParser(description='AEGIS local read-only diagnostics')
     parser.add_argument('--config',default='/etc/defense-agent/config.json')
     parser.add_argument('--model-config',default='/etc/defense-agent/ai.json')
     parser.add_argument('--database',default='/var/lib/defense-agent/incidents.db')
     parser.add_argument('--config-only',action='store_true',help='Validate configuration and model config without reading the incident database')
+    parser.add_argument('--diff-defaults',action='store_true',help='Show validated config.json settings that differ from built-in safe defaults')
     parser.add_argument('--json',action='store_true');args=parser.parse_args()
+    if args.diff_defaults:
+        try:diff=diff_defaults(args.config)
+        except (OSError,ValueError,TypeError,KeyError):
+            payload={'error':'Configuration unavailable or invalid; check local permissions and settings.'}
+            print(json.dumps(payload) if args.json else payload['error'])
+            return 1
+        if args.json:print(json.dumps(diff,indent=2))
+        else:
+            print('AEGIS / CONFIGURATION DIFF VS DEFAULTS')
+            if diff['elevated']:
+                print('Elevated settings: '+', '.join(diff['elevated']))
+            if not diff['differences']:
+                print('All configured settings match built-in defaults.')
+            else:
+                for row in diff['differences']:
+                    base=json.dumps(row['default']) if row['in_defaults'] else '(unset)'
+                    print(f"  {row['key']}: {base} -> {json.dumps(row['configured'])}")
+            print(diff['scope'])
+        return 0
     result=diagnose(args.config,args.model_config,args.database,config_only=args.config_only)
     if args.json:print(json.dumps(result))
     else:

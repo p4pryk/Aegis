@@ -301,12 +301,14 @@ def ordered_cases(data,sort='recent',pins=()):
     if pins:cases.sort(key=lambda c:c.get('id') not in pins)
     return cases
 
-def narrowed(data,query='',severity=None):
+CASE_STATUSES=('collecting','awaiting_analysis','recognized','defended','observing','review_required','analysis_error','defense_error','insufficient_evidence','authorized','superseded','review_closed')
+
+def narrowed(data,query='',severity=None,status=None):
     """Display filter for the event and case panels; evidence and responses are untouched."""
-    if not query and not severity:return data
+    if not query and not severity and not status:return data
     allowed={'warning':('warning','critical'),'critical':('critical',)}.get(severity)
     events=[e for e in data.get('observations',[]) if (not allowed or event_display(e)['level'] in allowed) and matches(' '.join(str(e.get(k,'')) for k in ('source','kind','subject','description'))+' '+event_display(e)['message'],query)]
-    cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and matches(case_text(c),query)]
+    cases=[c for c in data.get('cases',[]) if (not allowed or case_display(c)['level'] in allowed) and (not status or c.get('status')==status) and matches(case_text(c),query)]
     return dict(data,observations=events,cases=cases)
 
 def case_lines(data,width,selected=None,sort='recent',pins=(),filtered=False):
@@ -567,15 +569,15 @@ def footer(width,prompt=None,note='',mode='both',can_back=False,has_related=Fals
     for key,label in footer_keys(width,mode,note,can_back,has_related,has_parts):parts+=[(' '+key+' ','key'),(' '+label+'  ','keytext')]
     return [rule(width),spread(parts,[(note+' ','dim')] if note else [],width)]
 
-def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None,pins=(),detail=None,can_back=False):
+def render(data,width=104,height=32,mode='both',paused=False,error=None,now=None,case_id=None,offset=0,query='',severity=None,history=None,overlay=False,prompt=None,theme='',cursor=None,sort='recent',entity_type=None,note='',baseline=None,pins=(),detail=None,can_back=False,status=None):
     width=max(1,width);height=max(1,height);now=time.time() if now is None else now
     if width<32 or height<12:
         compact=[fit('◆ AEGIS / DEFENSE AGENT',width),fit('Enlarge the terminal window.',width)]
         return Frame((compact+[' '*width]*height)[:max(0,height-1)]+[fit('[q] quit',width)])
     lines=header(data,width,mode,now,paused,error,roomy=height>=30)+alerts(data,width,now,error)
-    shown=narrowed(data,query,severity) if mode in ('both','events','cases') else data
-    active_filter=bool(query or severity)
-    filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])
+    shown=narrowed(data,query,severity,status=status) if mode in ('both','events','cases') else data
+    active_filter=bool(query or severity or status)
+    filters=([('filter ','dim'),(query,'accent'),('  ','neutral')] if query else [])+([('severity ','dim'),('≥ '+severity,severity),('  ','neutral')] if severity else [])+([('status ','dim'),(status,'accent'),('  ','neutral')] if status else [])
     applied=0;extent=0;items=0;picked=None;origin=None;spans=[];has_related=False;has_parts=False;tab_row=len(lines)-2-len(alerts(data,width,now,error))
     def pane(title,body,context=(),focus=None):
         nonlocal applied,extent,origin
@@ -835,10 +837,15 @@ def main():
     parser.add_argument('--save-snapshot',metavar='FILE',help='Write the loaded snapshot as JSON for later --data-file viewing and exit')
     parser.add_argument('--export-entities',metavar='FILE',help='Write the entity table as CSV and exit')
     parser.add_argument('--export-cases',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as CSV and exit')
+    parser.add_argument('--export-jsonl',metavar='FILE',help='Write loaded cases (filtered by --filter/--severity if set) as SIEM-friendly NDJSON and exit')
     parser.add_argument('--export-bundle',metavar='DIR',help='Write a private offline incident handoff bundle (JSON, Markdown, CSVs, HTML and SHA-256 manifest) into new directory DIR and exit')
+    parser.add_argument('--sign-key',metavar='FILE',help='With --export-bundle, sign manifest.json into manifest.sig using system openssl and private key FILE (0600/0640)')
     parser.add_argument('--verify-bundle',metavar='DIR',help='Verify an exported incident handoff bundle against its SHA-256 manifest.json and exit 0 (valid) or 1 (invalid)')
+    parser.add_argument('--verify-key',metavar='FILE',help='With --verify-bundle, require and cryptographically verify manifest.sig using public key FILE')
+    parser.add_argument('--merge-bundles',nargs='+',metavar='DIR',help='Verify and correlate multiple exported incident bundles across hosts (supports --json and --export-report FILE)')
     parser.add_argument('--filter',default='',metavar='TEXT',help='Initial text filter for events, cases, entities, responses, review, queue, --snapshot and CSV/HTML exports')
     parser.add_argument('--severity',choices=('warning','critical'),help='Severity filter (warning or critical) for events, cases, entities, --snapshot and CSV/HTML exports')
+    parser.add_argument('--status',choices=CASE_STATUSES,help='Case status filter for Cases, --snapshot, --export-cases, --export-jsonl and --export-bundle')
     parser.add_argument('--sort',choices=SORTS,default='recent',help='Sort order for Cases and --export-cases (recent, severity, evidence)')
     parser.add_argument('--entity-type',choices=ENTITY_TYPES[1:],help='Entity type filter for Entities and --export-entities')
     parser.add_argument('--compare',metavar='FILE',help='Print what changed since a snapshot saved with --save-snapshot and exit; in the live console, use it as the baseline for c')
@@ -849,15 +856,17 @@ def main():
     parser.add_argument('--timeline',action='store_true',help='With --snapshot, print the evidence of every loaded case on one time axis')
     parser.add_argument('--follow',action='store_true',help='No interface: print one line per recorded change (new case, assessment, collector, receipt) until interrupted')
     parser.add_argument('--interval',type=float,default=2.0,metavar='SECONDS',help='Polling interval for --follow (minimum 1)')
-    parser.add_argument('--json',action='store_true',help='JSON output for --check, --find, --verify-bundle, --compare with --snapshot, and --follow (one object per line)')
+    parser.add_argument('--json',action='store_true',help='JSON output for --check, --find, --verify-bundle, --merge-bundles, --compare with --snapshot, and --follow')
     parser.add_argument('--bell',action='store_true',help='Ring the terminal bell when a new suspicious or failed case appears (b toggles)')
     parser.add_argument('--mouse',action='store_true',help='Enable mouse wheel scrolling and tab clicks (m toggles); disables terminal text selection')
     args=parser.parse_args();data={};error=None;query_filter=safe(args.filter).replace('\n',' ').strip()
     if args.verify_bundle:
         from report_export import verify_bundle
-        report_data=verify_bundle(args.verify_bundle)
+        report_data=verify_bundle(args.verify_bundle,verify_key=args.verify_key)
         if args.json:print(json.dumps(report_data,indent=2))
-        elif report_data['valid']:print(f"BUNDLE VALID: {report_data['bundle']} ({report_data['checked']} files verified against manifest.json)")
+        elif report_data['valid']:
+            sig_note=' + signature verified' if report_data.get('signature_verified') else ''
+            print(f"BUNDLE VALID: {report_data['bundle']} ({report_data['checked']} files verified against manifest.json{sig_note})")
         else:
             problems=[]
             if report_data['missing']:problems.append('missing: '+', '.join(report_data['missing']))
@@ -866,6 +875,15 @@ def main():
             if report_data['errors']:problems.extend(report_data['errors'])
             print('BUNDLE INVALID: '+'; '.join(problems))
         raise SystemExit(0 if report_data['valid'] else 1)
+    if args.merge_bundles:
+        from report_export import merge_bundles,merged_markdown
+        try:merged=merge_bundles(args.merge_bundles)
+        except (OSError,ValueError) as exc:raise SystemExit(str(exc))
+        if args.export_report:
+            write_private(args.export_report,merged_markdown(merged),quiet=args.json)
+        if args.json:print(json.dumps(merged,indent=2))
+        elif not args.export_report:print(merged_markdown(merged))
+        return
     def load(selected=None):
         if args.demo:
             from demo_data import snapshot
@@ -970,7 +988,7 @@ def main():
         frames=[]
         for key,label in VIEWS:
             selected=args.case or next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
-            frames.append((key,label,render(data,width,height,key,error=error,now=now_value,case_id=selected if key=='chain' else None,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,cursor=0 if key in ('cases','entities') else None)))
+            frames.append((key,label,render(data,width,height,key,error=error,now=now_value,case_id=selected if key=='chain' else None,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,cursor=0 if key in ('cases','entities') else None,status=args.status)))
         if baseline is not None:frames.append(('changes','Changes',render(data,width,height,'both',error=error,now=now_value,overlay='changes',baseline=baseline)))
         frames.append(('timeline','Timeline',render(data,width,height,'both',error=error,now=now_value,overlay='timeline')))
         flagged=[e for e in ordered_events(data) if event_display(e)['level']!='neutral']
@@ -984,12 +1002,13 @@ def main():
         from report_export import write_bundle
         now_bundle=frozen or time.time()
         try:
-            manifest=write_bundle(args.export_bundle,data,now_bundle,build_html(now_bundle),demo=args.demo,case_id=args.case,baseline=baseline if args.compare or args.since_last else None,query=query_filter,severity=args.severity,sort=args.sort,entity_type=args.entity_type)
+            manifest=write_bundle(args.export_bundle,data,now_bundle,build_html(now_bundle),demo=args.demo,case_id=args.case,baseline=baseline if args.compare or args.since_last else None,query=query_filter,severity=args.severity,sort=args.sort,entity_type=args.entity_type,status=args.status,sign_key=args.sign_key)
         except OSError as exc:raise SystemExit(str(exc))
-        print(f"Wrote bundle {args.export_bundle} ({len(manifest['files'])+1} files, manifest.json)")
+        sig_note=', manifest.sig' if args.sign_key else ''
+        print(f"Wrote bundle {args.export_bundle} ({len(manifest['files'])+1+(1 if args.sign_key else 0)} files, manifest.json{sig_note})")
         if args.since_last:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
         return
-    if args.export_report or args.save_snapshot or args.export_entities or args.export_cases:
+    if args.export_report or args.save_snapshot or args.export_entities or args.export_cases or args.export_jsonl:
         if error:raise SystemExit('Event store unavailable; nothing was written.')
         if args.export_report:
             from report_export import markdown
@@ -1000,7 +1019,10 @@ def main():
             write_private(args.export_entities,csv_text(data,query=query_filter,severity=args.severity,kind=args.entity_type))
         if args.export_cases:
             from report_export import cases_csv
-            write_private(args.export_cases,cases_csv(data,query=query_filter,severity=args.severity,sort=args.sort))
+            write_private(args.export_cases,cases_csv(data,query=query_filter,severity=args.severity,sort=args.sort,status=args.status))
+        if args.export_jsonl:
+            from report_export import cases_jsonl
+            write_private(args.export_jsonl,cases_jsonl(data,query=query_filter,severity=args.severity,sort=args.sort,status=args.status))
         if args.since_last and args.export_report:write_private(args.since_last,json.dumps(data,default=str),quiet=True)
         return
     if args.snapshot or not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -1018,7 +1040,7 @@ def main():
         elif args.timeline:
             from timeline_view import lines as timeline_lines
             output=logo(width)+source_heading(width,'TIMELINE')+timeline_lines(data,width,frozen)
-        else:output=report(data,width,mode,args.case,error,frozen,query=query_filter,severity=args.severity,entity_type=args.entity_type)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,note=saved_note())
+        else:output=report(data,width,mode,args.case,error,frozen,query=query_filter,severity=args.severity,entity_type=args.entity_type)+(wrapped(saved_note()+'; shown as recorded then, not a live view.',width,'warning') if frozen else []) if detail else render(data,width,height,mode,error=error,case_id=args.case,now=frozen,query=query_filter[:48],severity=args.severity,sort=args.sort,entity_type=args.entity_type,note=saved_note(),status=args.status)
         colored=args.color=='always' or (args.color=='auto' and sys.stdout.isatty() and not os.environ.get('NO_COLOR'))
         depth=color_depth()
         print('\n'.join(painted(line,args.theme,depth if depth!='none' or args.color!='always' else '256',ascii_only) if colored else plain(line,ascii_only).rstrip() for line in output))
@@ -1026,13 +1048,13 @@ def main():
         return
     import termios,tty
     original=termios.tcgetattr(sys.stdin);paused=False;selected=args.case;offset=0;next_poll=time.monotonic()+1;previous=None
-    theme=args.theme;depth=color_depth();query=query_filter[:48];severity=args.severity;overlay=False;prompt=None;history=collections.deque(maxlen=240)
+    theme=args.theme;depth=color_depth();query=query_filter[:48];severity=args.severity;status_filter=args.status;overlay=False;prompt=None;history=collections.deque(maxlen=240)
     drawn=None;lines=None;pending=collections.deque();modes=[key for key,_ in VIEWS];cursor=0;sort=args.sort;entity_type=args.entity_type;bell=args.bell;mouse=args.mouse;toast='';toast_until=0;known=None
     pins=set();detail=None;pickers=('events','cases','entities','responses','review','queue')
     overlay_offset=0;overlay_cursor=0;back_stack=collections.deque(maxlen=32);related_index={}
     rotate=max(3,args.rotate) if args.rotate else 0;next_rotate=time.monotonic()+rotate
     latest=lambda:next((c['id'] for c in sorted(data.get('cases',[]),key=lambda c:c.get('updated_at',0),reverse=True)),None)
-    def push_back():back_stack.append((mode,cursor,offset,query,severity,entity_type,sort,selected))
+    def push_back():back_stack.append((mode,cursor,offset,query,severity,status_filter,entity_type,sort,selected))
     def notable(snapshot):
         return {c.get('id'):(case_display(c)['label'],case_display(c)['kind_label']) for c in snapshot.get('cases',[]) if case_display(c)['level'] in ('warning','critical','defended')}
     def set_mouse(enabled):sys.stdout.write('\x1b[?1000h\x1b[?1006h' if enabled else '\x1b[?1000l\x1b[?1006l');sys.stdout.flush()
@@ -1047,13 +1069,13 @@ def main():
             size=shutil.get_terminal_size((104,32));width=args.width or size.columns;height=args.height or size.lines
             note=toast if time.monotonic()<toast_until else (f'rotate {rotate}s' if rotate else saved_note())
             # Rendering is the expensive part of the loop: skip it when no input to the frame changed this second.
-            inputs=(id(data),width,height,mode,paused,error,selected,offset,overlay_offset,query,prompt,severity,overlay,theme,cursor,overlay_cursor,sort,entity_type,tuple(sorted(pins)),id(detail),id(baseline),note,int(time.time()),len(history),bool(back_stack))
+            inputs=(id(data),width,height,mode,paused,error,selected,offset,overlay_offset,query,prompt,severity,status_filter,overlay,theme,cursor,overlay_cursor,sort,entity_type,tuple(sorted(pins)),id(detail),id(baseline),note,int(time.time()),len(history),bool(back_stack))
             # Queued filter text and queued scrolling are drawn once, when the queue is empty: neither needs a fresh frame.
             waiting=bool(pending) and lines is not None and (prompt is not None or KEYMAP.get(pending[0]) in MOVES or re.fullmatch(rb'\x1b\[<6[45];\d+;\d+[Mm]',pending[0]) is not None)
             if inputs!=drawn and not waiting:
                 active_cursor=overlay_cursor if overlay in ('changes','timeline') else (cursor if not overlay and mode in pickers else None)
                 active_offset=overlay_offset if overlay else offset
-                lines=render(data,max(1,width-1),height,mode,paused,error,now=frozen if not error else None,case_id=selected,offset=active_offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=active_cursor,sort=sort,pins=pins,detail=detail,entity_type=entity_type,note=note,baseline=baseline,can_back=bool(back_stack));drawn=inputs
+                lines=render(data,max(1,width-1),height,mode,paused,error,now=frozen if not error else None,case_id=selected,offset=active_offset,query=query if prompt is None else prompt,severity=severity,history=history,overlay=overlay,prompt=prompt,theme=theme,cursor=active_cursor,sort=sort,pins=pins,detail=detail,entity_type=entity_type,note=note,baseline=baseline,can_back=bool(back_stack),status=status_filter);drawn=inputs
                 if overlay:
                     overlay_offset=lines.offset
                     if overlay in ('changes','timeline'):overlay_cursor=lines.cursor
@@ -1120,16 +1142,16 @@ def main():
                     else:toast='no linked case in loaded snapshot';toast_until=time.monotonic()+3
                     continue
                 if key==b'\x1b' and overlay:overlay=False;continue
-                if key==b'\x1b':query='';severity=None
+                if key==b'\x1b':query='';severity=None;status_filter=None
                 if key in (b'\x7f',b'\x08') and not overlay and back_stack:
-                    mode,cursor,offset,query,severity,entity_type,sort,selected=back_stack.pop();continue
+                    mode,cursor,offset,query,severity,status_filter,entity_type,sort,selected=back_stack.pop();continue
                 if key==b'T':overlay=False if overlay=='timeline' else 'timeline';overlay_offset=0;overlay_cursor=0
                 if key==b'd' and not overlay and mode in ('responses','review') and isinstance(lines.picked,dict) and lines.picked.get('receipt'):
                     detail=lines.picked['receipt'];overlay='receipt';overlay_offset=0;continue
                 if key==b'x' and mode=='cases' and not overlay and lines.picked:
                     pins.symmetric_difference_update({lines.picked});toast=('pinned ' if lines.picked in pins else 'unpinned ')+str(lines.picked)[:12];toast_until=time.monotonic()+3
                     # Keep the selection on the case that just moved.
-                    order=[c.get('id') for c in ordered_cases(narrowed(data,query,severity),sort,pins)]
+                    order=[c.get('id') for c in ordered_cases(narrowed(data,query,severity,status_filter),sort,pins)]
                     if lines.picked in order:cursor=order.index(lines.picked)
                 if key==b'y':
                     value=None

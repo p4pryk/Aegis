@@ -232,4 +232,50 @@ class Applications(unittest.TestCase):
         report='\n'.join(console.source_lines({'sensor_health':health},120,time.time()))
         self.assertIn('App backend',report);self.assertIn('APPLICATION SOURCES',report);self.assertIn('jsonl',report)
 
+    def test_postgres_adapter_parses_auth_and_permission_events_without_raw_sql(self):
+        pg_source=dict(name='pg',application='postgres',path=str(self.root/'pg.log'),format='postgres',owner_uid=os.geteuid())
+        self.assertIn('pg',apps.sources({'application_sources':[pg_source],'auto_access_logs':False}))
+        now=time.time()-10
+        def fmt(ts):return datetime.datetime.fromtimestamp(ts,datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f UTC')
+        for n in range(5):
+            line=f'{fmt(now+n)} [10{n}] 198.51.100.77(44{n}) alice@appdb FATAL:  password authentication failed for user "alice"'
+            ev=apps.parse(line,pg_source,f'pg-fail-{n}')
+            self.assertEqual((ev['details']['event'],ev['details']['outcome'],ev['details']['user'],ev['details']['ip']),('authentication','failure','alice','198.51.100.77'))
+            self.insert(ev)
+        ok_line=f'{fmt(now+6)} [110] 198.51.100.77(450) alice@appdb LOG:  connection authenticated: identity="alice" method=scram-sha-256'
+        ok_ev=apps.parse(ok_line,pg_source,'pg-ok')
+        self.assertEqual((ok_ev['details']['event'],ok_ev['details']['outcome'],ok_ev['details']['user']),('authentication','success','alice'))
+        self.insert(ok_ev)
+        snap=self.engine.snapshot(*self.cases()[-1])
+        self.assertEqual(snap['allowed_actions'],[])
+        self.assertEqual(snap['signals'],[{'kind':'reported_app_success_after_failures','failure_count':5}])
+        hba=apps.parse(f'{fmt(now+7)} [111] [unknown]@[unknown] FATAL:  no pg_hba.conf entry for host "203.0.113.9", user "bob", database "prod"',pg_source,'pg-hba')
+        self.assertEqual((hba['details']['outcome'],hba['details']['user'],hba['details']['ip']),('failure','bob','203.0.113.9'))
+        denied=apps.parse(f'{fmt(now+8)} [112] 198.51.100.77(451) alice@appdb ERROR:  permission denied for table secret_payroll',pg_source,'pg-err')
+        self.assertEqual((denied['details']['event'],denied['details']['outcome'],denied['details']['review_signal']),('security_alert','failure',True))
+        self.assertNotIn('secret_payroll',json.dumps(denied))
+
+    def test_mysql_and_redis_adapters_parse_auth_and_acl_without_raw_payloads(self):
+        my_source=dict(name='mariadb',application='mariadb',path=str(self.root/'mysql.log'),format='mysql',owner_uid=os.geteuid())
+        rd_source=dict(name='redis',application='redis',path=str(self.root/'redis.log'),format='redis',owner_uid=os.geteuid())
+        configured=apps.sources({'application_sources':[my_source,rd_source],'auto_access_logs':False})
+        self.assertIn('mariadb',configured);self.assertIn('redis',configured)
+        now=time.time()-10
+        my_ts=datetime.datetime.fromtimestamp(now,datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.123456Z')
+        my_denied=apps.parse(f"{my_ts} 42 [Warning] [MY-010926] [Server] Access denied for user 'svc_app'@'203.0.113.44' (using password: YES)",my_source,'my-1')
+        self.assertEqual((my_denied['details']['event'],my_denied['details']['outcome'],my_denied['details']['user'],my_denied['details']['ip']),('authentication','failure','svc_app','203.0.113.44'))
+        my_abort=apps.parse(f"{my_ts} 43 [Note] Aborted connection 43 to db: 'prod' user: 'backup' host: '2001:db8::9' (Got an error reading communication packets)",my_source,'my-2')
+        self.assertEqual((my_abort['details']['event'],my_abort['details']['outcome'],my_abort['details']['user'],my_abort['details']['ip']),('authentication','failure','backup','2001:db8::9'))
+        # Non-IP hostname is not misclassified as an IP address.
+        my_host=apps.parse(f"{my_ts} 44 [Warning] Access denied for user 'root'@'db-client.internal' (using password: NO)",my_source,'my-3')
+        self.assertEqual(my_host['details']['user'],'root');self.assertNotIn('ip',my_host['details'])
+        # Redis auth failures and ACL denials do not leak raw commands or secret keys.
+        rd_ts=datetime.datetime.fromtimestamp(now,datetime.timezone.utc).strftime('%d %b %Y %H:%M:%S.123')
+        rd_auth=apps.parse(f"1234:M {rd_ts} # WRONGPASS invalid username-password pair user=cache_user client=198.51.100.88:55123 cmd=AUTH supersecret",rd_source,'rd-1')
+        self.assertEqual((rd_auth['details']['event'],rd_auth['details']['outcome'],rd_auth['details']['user'],rd_auth['details']['ip']),('authentication','failure','cache_user','198.51.100.88'))
+        self.assertNotIn('supersecret',json.dumps(rd_auth))
+        rd_acl=apps.parse(f"1234:M {rd_ts} * NOPERM this user has no permissions to run the 'flushall' command addr=198.51.100.88:55124 user=readonly",rd_source,'rd-2')
+        self.assertEqual((rd_acl['details']['event'],rd_acl['details']['outcome'],rd_acl['details']['review_signal'],rd_acl['details']['user'],rd_acl['details']['ip']),('security_alert','failure',True,'readonly','198.51.100.88'))
+        self.assertNotIn('flushall',json.dumps(rd_acl))
+
 if __name__=='__main__':unittest.main()

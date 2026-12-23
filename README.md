@@ -147,6 +147,7 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--entities` | Open the entity pivot; with `--snapshot`, print the full table. |
 | `--filter TEXT` | Apply an initial text filter to Events, Cases, Entities, Responses, Review, Queue, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
 | `--severity warning\|critical` | Apply a severity filter (`warning` for suspicious and above, `critical` for errors only) to Events, Cases, Entities, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
+| `--status STATUS` | Filter Cases (`3`), `--snapshot`, `--export-cases`, `--export-jsonl`, `--export-html` and `--export-bundle` to one exact recorded status (`defended`, `review_required`, `suspicious`, `insufficient_evidence`, `benign`, `model_error`, `pending`, `analyzing`). |
 | `--sort recent\|severity\|evidence` | Set the sort order for Cases (`3`), `--snapshot` and `--export-cases`. |
 | `--entity-type TYPE` | Filter Entities (`0`), `--snapshot --entities` and `--export-entities` to one type (`address`, `account`, `path`, `service`, `application`). |
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
@@ -156,14 +157,16 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--check` | Print a one-line health summary and exit `0` (nothing recorded needs attention), `1` (review items, unconfirmed receipts, collector gaps, degraded model worker, lost audit records, dropped journal events, storage pressure or a silent response worker) or `2` (event store unreadable or agent heartbeat stale). Suitable for cron or a monitoring probe; it reads recorded state only. |
 | `--find TEXT` | Print the loaded cases (including `review_cases`), entities, events and response receipts that mention `TEXT` (supports `--json`). Exits `0` on a match, `1` on none, `2` if the store is unreadable. It searches the loaded snapshot only; no match is not evidence of absence on the host. |
 | `--follow` | No interface: print one line per recorded change (new case, assessment change, operational state transition, collector transition, response receipt) until interrupted. `--interval SECONDS` sets the poll period (default 2, minimum 1); with `--compare FILE` or `--since-last FILE` the first comparison is against that snapshot. |
-| `--json` | JSON output for `--check`, `--find`, `--compare` with `--snapshot`, and `--follow` (one object per line). |
+| `--json` | JSON output for `--check`, `--find`, `--compare` with `--snapshot`, `--verify-bundle`, `--merge-bundles` and `--follow` (one object per line). |
 | `--timeline` | With `--snapshot`, print the timeline. |
-| `--export-cases FILE` | Write loaded cases (respecting `--filter`, `--severity` and `--sort`) as CSV (mode `0600`, formula cells prefixed with `'`, 32+ hex tokens redacted) and exit. |
+| `--export-cases FILE` | Write loaded cases (respecting `--filter`, `--severity`, `--status` and `--sort`) as CSV (mode `0600`, formula cells prefixed with `'`, 32+ hex tokens redacted) and exit. |
+| `--export-jsonl FILE` | Write loaded cases (respecting `--filter`, `--severity`, `--status` and `--sort`) as SIEM-friendly newline-delimited JSON (`aegis-case-v1`, mode `0600`, 32+ hex tokens redacted) and exit. |
 | `--export-entities FILE` | Write the entity table (respecting `--filter`, `--severity` and `--entity-type`) as CSV and exit. Cells a spreadsheet would read as a formula are prefixed with `'`. |
 | `--export-html FILE` | Write every view as one self-contained HTML page (no scripts, no network requests, UTC timestamp) and exit. |
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state (including storage, queue, review and audit stream-gap counts), collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case (including loaded `review_cases`). |
-| `--export-bundle DIR` | Create a new owner-only directory (`0700`, refusing existing paths/symlinks) containing a complete offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html`, plus `manifest.json` with SHA-256 checksums and filter metadata; all files `0600`) and exit. |
-| `--verify-bundle DIR` | Verify an exported incident handoff bundle offline against its `manifest.json` (checking file sizes, SHA-256 digests, missing files and unexpected extra files; supports `--json`), exiting `0` if intact or `1` otherwise. |
+| `--export-bundle DIR` | Create a new owner-only directory (`0700`, refusing existing paths/symlinks) containing a complete offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html`, plus `manifest.json` with SHA-256 checksums and filter metadata; all files `0600`) and exit. Add `--sign-key FILE` (PEM private key, mode `0600`/`0640`) to sign `manifest.json` into `manifest.sig` via `openssl`. |
+| `--verify-bundle DIR` | Verify an exported incident handoff bundle offline against its `manifest.json` (checking file sizes, SHA-256 digests, missing files and unexpected extra files; supports `--json`), exiting `0` if intact or `1` otherwise. Add `--verify-key FILE` (PEM public key) to cryptographically verify `manifest.sig` via `openssl`. |
+| `--merge-bundles DIR [DIR ...]` | Verify and correlate 1–32 exported host bundles offline, surfacing shared entities across hosts (context only) and combined cases (supports `--json` and `--export-report FILE`). |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
 ```bash
@@ -310,9 +313,10 @@ For a local, read-only configuration and collector status check:
 sudo python3 /opt/defense-agent/doctor.py
 sudo python3 /opt/defense-agent/doctor.py --json
 python3 /opt/defense-agent/doctor.py --config /path/to/config.json --model-config /path/to/ai.json --config-only
+python3 /opt/defense-agent/doctor.py --config /path/to/config.json --diff-defaults
 ```
 
-The diagnostic reads local configuration and health metadata without network calls or printing model settings (`--config-only` validates configuration files pre-deploy without opening the incident database). It reports missing or stale information as unknown. Exit code `0` means all checks are currently OK; `1` means at least one warning or unknown result. Model connectivity is not tested, and a quiet collector does not prove that an application emits logs. Recorded journal cursor/drop gaps can be acknowledged auditably with `sudo python3 /opt/defense-agent/maintenance.py --ack-journal-gap ssh|journal_context --reason "..."` (history: `--journal-gap-history`); any newer gap re-opens the warning automatically.
+The diagnostic reads local configuration and health metadata without network calls or printing model settings (`--config-only` validates configuration files pre-deploy without opening the incident database; `--diff-defaults` lists validated `config.json` overrides against safe built-in defaults and highlights elevated flags). It reports missing or stale information as unknown. Exit code `0` means all checks are currently OK; `1` means at least one warning or unknown result. Model connectivity is not tested, and a quiet collector does not prove that an application emits logs. Recorded journal cursor/drop gaps can be acknowledged auditably with `sudo python3 /opt/defense-agent/maintenance.py --ack-journal-gap ssh|journal_context --reason "..."` (history: `--journal-gap-history`); any newer gap re-opens the warning automatically.
 
 ## Release candidate: Linux deployment contract
 
@@ -606,6 +610,16 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-22 — MySQL/MariaDB & Redis adapters, OpenSSL bundle signing, case status filter, provider-agnostic AI auth, SIEM NDJSON export, multi-host correlation and config diff
+
+- Extend `ai_worker.py` beyond Azure Managed Identity with explicit fail-closed `auth_mode` (`azure_imds` default, `bearer_file` reading a root/owner-only `0600`/`0640` `O_NOFOLLOW` secret file, and `none` strictly limited to loopback hosts), configurable `api_path` (e.g., `/v1/chat/completions` for OpenAI-compatible gateways/Ollama/vLLM) and loopback-only `allow_loopback_http` while keeping HTTPS, host-scope and redirect-refusal enforced for all remote endpoints.
+- Add explicit metadata-only database/cache log adapters in `application_sources.py` (`format="postgres"`, `format="mysql"`, `format="redis"`) parsing authentication failures/successes and permission/ACL denials without retaining SQL queries, Redis commands or raw messages (participating in `reported_app_success_after_failures` review-only correlation), and update `coverage_check.py` hints accordingly.
+- Add optional OpenSSL cryptographic bundle signing and verification (`console.py --export-bundle DIR --sign-key PRIV.pem` producing `manifest.sig` mode `0600` after verifying `0600`/`0640` non-symlink key safety, and `--verify-bundle DIR --verify-key PUB.pem` supporting Ed25519 via `pkeyutl` and RSA/ECDSA via `dgst -sha256`).
+- Add exact case status filtering (`console.py --status STATUS`) across interactive TUI, `--snapshot`, `--export-cases`, `--export-jsonl`, `--export-html` and `--export-bundle` (recorded in `manifest.json` filter metadata).
+- Add SIEM-friendly NDJSON case export (`console.py --export-jsonl FILE`, schema `aegis-case-v1`, mode `0600`, 32+ hex redacted) and offline multi-host bundle correlation (`console.py --merge-bundles DIR [DIR ...] [--json] [--export-report FILE]`) that verifies every input bundle fail-closed and surfaces shared entities across hosts (labelled context only).
+- Add `doctor.py --diff-defaults` (and `--json`) to inspect validated `config.json` overrides against safe built-in defaults and highlight elevated flags, report `auth_mode` safely in `doctor.py` without disclosing secret paths, and expand `.github/workflows/ci.yml` CLI smoke checks.
+- Validated offline only: **506 unit tests** pass (9 root/Linux-only skips), plus `python3 -m compileall -q aegis`, `bash -n aegis/*.sh`, and offline CLI smoke checks (`--status defended --export-jsonl`, Ed25519 `--export-bundle --sign-key`, `--verify-bundle --verify-key`, `--merge-bundles`, `doctor.py --config-only`, `doctor.py --diff-defaults`). Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-22 — Modern auditctl parsing, cross-filesystem quarantine, bundle verification, journal-gap acknowledgement, pre-deploy doctor and receipt details
 

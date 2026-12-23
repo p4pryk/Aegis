@@ -6,7 +6,86 @@ from journal_sources import sqli_signature,web_request_signals
 FIELDS=('time','event','outcome','user','ip','request_id','session_id','method','path','status')
 EVENTS=('http_request','authentication','account_created','permission_changed','security_alert','application_error')
 ACCESS=re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "([A-Z]{3,10}) (\S+) HTTP/[0-9.]+" ([0-9]{3}) (?:\d+|-)(?: "[^"\r\n]*" "[^"\r\n]*")?\s*$')
+POSTGRES=re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?) (UTC|[+-]\d{2}:?\d{2}) \[\d+\] (.*?)(FATAL|LOG|ERROR):\s+(.*)$')
+PG_HOST_PREFIX=re.compile(r'\b(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:]+)\(\d+\)')
+PG_USER_PREFIX=re.compile(r'\b([A-Za-z0-9_.@-]{1,64})@[A-Za-z0-9_.-]{1,64}\b')
+PG_PW_FAIL=re.compile(r'password authentication failed for user "([^"]+)"')
+PG_HBA_FAIL=re.compile(r'no pg_hba\.conf entry for host "([^"]+)", user "([^"]+)"')
+PG_ROLE_FAIL=re.compile(r'role "([^"]+)" does not exist')
+PG_AUTH_OK=re.compile(r'connection authenticated: identity="([^"]+)"')
+MYSQL=re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2}))\s+\d+\s+\[(?:Warning|ERROR|Note|System)\]\s+(?:\[[^\]]+\]\s+)*(.*)$')
+MYSQL_DENIED=re.compile(r"Access denied for user '([^']+)'@'([^']+)'")
+MYSQL_ABORTED=re.compile(r"Aborted connection \d+ to db: .*? user: '([^']+)' host: '([^']+)'")
+REDIS=re.compile(r'^\d+:[A-Z]\s+(\d{1,2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)\s+[.#*-]\s+(.*)$')
+REDIS_ADDR=re.compile(r'\b(?:addr|client|from)=?(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\])(?::\d+)?\b')
+REDIS_USER=re.compile(r'\buser=([A-Za-z0-9_.@-]{1,64})\b')
 NAME=re.compile(r'[A-Za-z0-9_.-]{1,64}')
+
+
+def parse_ip(text):
+    if not isinstance(text,str):return None
+    cleaned=text.strip('[]')
+    try:return str(ipaddress.ip_address(cleaned))
+    except ValueError:return None
+
+
+def parse_mysql(raw):
+    match=MYSQL.fullmatch(raw.strip())
+    if not match:return None
+    ts_text,msg=match.groups()
+    stamp=datetime.datetime.fromisoformat(ts_text.replace('Z','+00:00')).timestamp()
+    if m:=MYSQL_DENIED.search(msg):
+        return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=m[1],ip=parse_ip(m[2])).items() if v is not None}
+    if m:=MYSQL_ABORTED.search(msg):
+        return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=m[1],ip=parse_ip(m[2])).items() if v is not None}
+    return None
+
+
+def parse_redis(raw):
+    match=REDIS.fullmatch(raw.strip())
+    if not match:return None
+    ts_text,msg=match.groups()
+    base=ts_text.split('.',1)[0]
+    stamp=datetime.datetime.strptime(base,'%d %b %Y %H:%M:%S').replace(tzinfo=datetime.timezone.utc).timestamp()
+    ip=parse_ip(m[1]) if (m:=REDIS_ADDR.search(msg)) else None
+    user=m[1] if (m:=REDIS_USER.search(msg)) else None
+    if any(tok in msg for tok in ('WRONGPASS','NOAUTH','AUTH failed')):
+        return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=user,ip=ip).items() if v is not None}
+    if any(tok in msg for tok in ('NOPERM','operation not permitted','ACL denied')):
+        return {k:v for k,v in dict(time=stamp,event='security_alert',outcome='failure',user=user,ip=ip).items() if v is not None}
+    return None
+
+
+def parse_postgres(raw):
+    match=POSTGRES.fullmatch(raw.strip())
+    if not match:return None
+    dt_text,tz,prefix,level,msg=match.groups()
+    tz_iso='+00:00' if tz=='UTC' else (tz if ':' in tz else tz[:3]+':'+tz[3:])
+    stamp=datetime.datetime.fromisoformat(dt_text.replace(' ','T')+tz_iso).timestamp()
+    ip=None
+    host_hit=PG_HOST_PREFIX.search(prefix)
+    if host_hit:
+        try:ip=str(ipaddress.ip_address(host_hit[1]))
+        except ValueError:ip=None
+    user=None
+    user_hit=PG_USER_PREFIX.search(prefix)
+    if user_hit and user_hit[1]!='[unknown]':user=user_hit[1]
+    if level=='FATAL':
+        if m:=PG_PW_FAIL.search(msg):
+            return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=m[1],ip=ip).items() if v is not None}
+        if m:=PG_HBA_FAIL.search(msg):
+            try:hba_ip=str(ipaddress.ip_address(m[1]))
+            except ValueError:hba_ip=ip
+            return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=m[2],ip=hba_ip).items() if v is not None}
+        if m:=PG_ROLE_FAIL.search(msg):
+            return {k:v for k,v in dict(time=stamp,event='authentication',outcome='failure',user=m[1],ip=ip).items() if v is not None}
+    elif level=='LOG':
+        if m:=PG_AUTH_OK.search(msg):
+            return {k:v for k,v in dict(time=stamp,event='authentication',outcome='success',user=m[1],ip=ip).items() if v is not None}
+    elif level=='ERROR' and msg.startswith('permission denied'):
+        return {k:v for k,v in dict(time=stamp,event='security_alert',outcome='failure',user=user,ip=ip).items() if v is not None}
+    return None
+
 
 def sources(config):
     result={};paths=set();items=config.get('application_sources',[])
@@ -29,7 +108,7 @@ def sources(config):
         if not isinstance(path,str) or not pathlib.PurePosixPath(path).is_absolute() or '..' in pathlib.PurePosixPath(path).parts or '\x00' in path:raise ValueError('Application paths must be absolute')
         if source['name'] in result or path in paths:raise ValueError('Duplicate application source name/path')
         if type(owner) is not int or not 0<=owner<4294967295:raise ValueError('Invalid log owner UID')
-        if source.get('format') not in ('jsonl','access'):raise ValueError('Supported application formats: jsonl, access')
+        if source.get('format') not in ('jsonl','access','postgres','mysql','redis'):raise ValueError('Supported application formats: jsonl, access, postgres, mysql, redis')
         mapping=source.setdefault('fields',{});events=source.setdefault('events',{})
         if not isinstance(mapping,dict) or set(mapping)-set(FIELDS) or any(not isinstance(v,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',v) for v in mapping.values()):raise ValueError('Invalid application field mapping')
         if not isinstance(events,dict) or len(events)>32 or any(not isinstance(k,str) or len(k)>128 or v not in EVENTS for k,v in events.items()):raise ValueError('Invalid event mapping')
@@ -56,6 +135,15 @@ def parse(raw,source,identifier):
         if not match:return None
         stamp=datetime.datetime.strptime(match[2],'%d/%b/%Y:%H:%M:%S %z').timestamp()
         record=dict(time=stamp,event='http_request',ip=match[1],method=match[3],path=match[4],status=int(match[5]))
+    elif source['format']=='postgres':
+        record=parse_postgres(raw)
+        if not record:return None
+    elif source['format']=='mysql':
+        record=parse_mysql(raw)
+        if not record:return None
+    elif source['format']=='redis':
+        record=parse_redis(raw)
+        if not record:return None
     else:
         data=json.loads(raw)
         if not isinstance(data,dict):raise ValueError('Expected a JSON object')

@@ -26,8 +26,14 @@ jobs:
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          python aegis/console.py --demo --export-bundle "$tmp/bundle" --width 110 --height 30
-          python aegis/console.py --verify-bundle "$tmp/bundle" --json
+          python aegis/console.py --demo --status defended --export-jsonl "$tmp/cases.jsonl"
+          openssl genpkey -algorithm ED25519 -out "$tmp/bundle.key" && chmod 600 "$tmp/bundle.key"
+          openssl pkey -in "$tmp/bundle.key" -pubout -out "$tmp/bundle.pub"
+          python aegis/console.py --demo --export-bundle "$tmp/host-a" --sign-key "$tmp/bundle.key" --width 110 --height 30
+          python aegis/console.py --demo --export-bundle "$tmp/host-b" --width 110 --height 30
+          python aegis/console.py --verify-bundle "$tmp/host-a" --verify-key "$tmp/bundle.pub" --json
+          python aegis/console.py --merge-bundles "$tmp/host-a" "$tmp/host-b" --json > /dev/null
           printf '{"response_mode":"observe","auto_access_logs":false}\n' > "$tmp/config.json"
           printf '{"endpoint":"https://example.invalid","deployment":"ci-smoke"}\n' > "$tmp/ai.json"
           python aegis/doctor.py --config "$tmp/config.json" --model-config "$tmp/ai.json" --config-only --json
+          python aegis/doctor.py --config "$tmp/config.json" --diff-defaults --json

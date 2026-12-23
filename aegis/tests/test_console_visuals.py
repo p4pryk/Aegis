@@ -982,4 +982,84 @@ class ConsoleVisuals(unittest.TestCase):
             if slave>=0:os.close(slave)
             os.close(master)
 
+    def test_export_jsonl_and_merge_bundles_cross_host_correlation(self):
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);jsonl_path=root/'cases.jsonl'
+            done=subprocess.run([sys.executable,script,'--demo','--severity','warning','--export-jsonl',str(jsonl_path)],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0,done.stderr)
+            self.assertEqual(jsonl_path.stat().st_mode&0o777,0o600)
+            records=[json.loads(line) for line in jsonl_path.read_text().splitlines() if line.strip()]
+            self.assertTrue(records)
+            self.assertTrue(all(r['schema']=='aegis-case-v1' and r['level'] in ('warning','critical') for r in records))
+            # Export two bundles and correlate them offline with --merge-bundles.
+            b1=root/'host-web-01';b2=root/'host-db-01'
+            for b in (b1,b2):
+                res=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(b),'--width','110','--height','30'],capture_output=True,text=True)
+                self.assertEqual(res.returncode,0,res.stderr)
+            merged_md=root/'merged.md'
+            merged=subprocess.run([sys.executable,script,'--merge-bundles',str(b1),str(b2),'--json','--export-report',str(merged_md)],capture_output=True,text=True)
+            self.assertEqual(merged.returncode,0,merged.stderr)
+            payload=json.loads(merged.stdout)
+            self.assertEqual(payload['schema'],'aegis-merged-bundles-v1')
+            self.assertEqual(payload['host_count'],2)
+            self.assertTrue(payload['shared_entities'])
+            self.assertTrue(all(len(e['hosts'])==2 for e in payload['shared_entities']))
+            self.assertIn('context only',payload['scope'])
+            self.assertEqual(merged_md.stat().st_mode&0o777,0o600)
+            self.assertIn('Shared entities across hosts',merged_md.read_text())
+            # Tampering one bundle causes --merge-bundles to fail closed.
+            (b2/'report.md').write_text('tampered')
+            bad=subprocess.run([sys.executable,script,'--merge-bundles',str(b1),str(b2)],capture_output=True,text=True)
+            self.assertNotEqual(bad.returncode,0);self.assertIn('Invalid or tampered bundle',bad.stderr)
+
+    def test_signed_bundle_verification_and_status_filtering(self):
+        import csv,io,shutil
+        script=str(pathlib.Path(console.__file__))
+        # Case status filtering works in render(), --export-cases, and --export-jsonl.
+        defended_frame=console.render(self.data,120,32,'cases',now=NOW,status='defended')
+        self.assertIn('status defended','\n'.join(defended_frame))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);csv_out=root/'defended.csv';jsonl_out=root/'review.jsonl'
+            r_csv=subprocess.run([sys.executable,script,'--demo','--status','defended','--export-cases',str(csv_out)],capture_output=True,text=True)
+            self.assertEqual(r_csv.returncode,0,r_csv.stderr)
+            rows=list(csv.DictReader(io.StringIO(csv_out.read_text())))
+            self.assertGreaterEqual(len(rows),1)
+            self.assertTrue(all(row['status']=='defended' for row in rows))
+            r_jsonl=subprocess.run([sys.executable,script,'--demo','--status','review_required','--export-jsonl',str(jsonl_out)],capture_output=True,text=True)
+            self.assertEqual(r_jsonl.returncode,0,r_jsonl.stderr)
+            recs=[json.loads(line) for line in jsonl_out.read_text().splitlines() if line.strip()]
+            self.assertTrue(recs)
+            self.assertTrue(all(rec['status']=='review_required' for rec in recs))
+            if not shutil.which('openssl'):return
+            priv=root/'bundle.key';pub=root/'bundle.pub'
+            subprocess.run(['openssl','genpkey','-algorithm','ED25519','-out',str(priv)],check=True,capture_output=True)
+            priv.chmod(0o600)
+            subprocess.run(['openssl','pkey','-in',str(priv),'-pubout','-out',str(pub)],check=True,capture_output=True)
+            # Signing with an overly permissive key is refused.
+            loose=root/'loose.key';loose.write_bytes(priv.read_bytes());loose.chmod(0o644)
+            bad_key=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(root/'b_bad'),'--sign-key',str(loose)],capture_output=True,text=True)
+            self.assertNotEqual(bad_key.returncode,0);self.assertIn('0600',bad_key.stderr)
+            # Signed bundle verifies with --verify-key and records status filter in manifest.
+            signed_dir=root/'signed_bundle'
+            mk=subprocess.run([sys.executable,script,'--demo','--status','defended','--export-bundle',str(signed_dir),'--sign-key',str(priv),'--width','110','--height','30'],capture_output=True,text=True)
+            self.assertEqual(mk.returncode,0,mk.stderr)
+            self.assertEqual((signed_dir/'manifest.sig').stat().st_mode&0o777,0o600)
+            self.assertEqual(json.loads((signed_dir/'manifest.json').read_text())['filters']['status'],'defended')
+            ok=subprocess.run([sys.executable,script,'--verify-bundle',str(signed_dir),'--verify-key',str(pub),'--json'],capture_output=True,text=True)
+            self.assertEqual(ok.returncode,0,ok.stderr)
+            ver=json.loads(ok.stdout)
+            self.assertTrue(ver['valid']);self.assertTrue(ver['signed']);self.assertTrue(ver['signature_verified'])
+            # Tampering manifest.sig fails signature verification.
+            orig_sig=(signed_dir/'manifest.sig').read_bytes()
+            (signed_dir/'manifest.sig').write_bytes(bytes([orig_sig[0]^0xff])+orig_sig[1:])
+            bad_sig=subprocess.run([sys.executable,script,'--verify-bundle',str(signed_dir),'--verify-key',str(pub),'--json'],capture_output=True,text=True)
+            self.assertEqual(bad_sig.returncode,1)
+            self.assertFalse(json.loads(bad_sig.stdout)['signature_verified'])
+            # Missing manifest.sig fails when --verify-key is supplied.
+            (signed_dir/'manifest.sig').unlink()
+            missing_sig=subprocess.run([sys.executable,script,'--verify-bundle',str(signed_dir),'--verify-key',str(pub),'--json'],capture_output=True,text=True)
+            self.assertEqual(missing_sig.returncode,1)
+            self.assertFalse(json.loads(missing_sig.stdout)['valid'])
+
 if __name__=='__main__':unittest.main()

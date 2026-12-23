@@ -122,3 +122,20 @@ class Doctor(unittest.TestCase):
         self.assertEqual(by_name['Collector']['status'],'OK')
         self.assertEqual(by_name['Coverage']['status'],'WARN')
         self.assertIn('2 coverage review item(s)',by_name['Coverage']['detail'])
+
+    def test_diff_defaults_and_model_auth_mode_reporting(self):
+        self.config.write_text(json.dumps({'response_mode':'enforce','lab_response_enabled':True,'block_seconds':120,'auto_access_logs':False}))
+        diff=doctor.diff_defaults(self.config)
+        keys={row['key']:row for row in diff['differences']}
+        self.assertEqual(keys['response_mode']['default'],'observe')
+        self.assertEqual(keys['response_mode']['configured'],'enforce')
+        self.assertEqual(keys['block_seconds']['configured'],120)
+        self.assertIn('response_mode=enforce (automatic containment enabled)',diff['elevated'])
+        self.assertIn('lab_response_enabled=true',diff['elevated'])
+        # Model configuration reports auth_mode without disclosing token_file path.
+        self.model.write_text(json.dumps({'endpoint':'https://example.invalid','deployment':'m','auth_mode':'bearer_file','token_file':'/etc/defense-agent/SECRET_TOKEN_PATH'}))
+        res=doctor.diagnose(self.config,self.model,self.db,self.now,config_only=True)
+        model_check=next(c for c in res['checks'] if c['name']=='Model configuration')
+        self.assertEqual(model_check['status'],'OK')
+        self.assertIn('bearer_file',model_check['detail'])
+        self.assertNotIn('SECRET_TOKEN_PATH',json.dumps(res))
