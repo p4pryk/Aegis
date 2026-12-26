@@ -319,7 +319,7 @@ def cases_jsonl(data, query='', severity=None, sort='recent', status=None):
     return ('\n'.join(rows) + '\n') if rows else ''
 
 
-def merge_bundles(directories):
+def merge_bundles(directories, verify_key=None):
     """Verify and correlate multiple offline incident bundles across hosts (read-only)."""
     import json, pathlib
     from console import read_json_file, RANK
@@ -332,7 +332,7 @@ def merge_bundles(directories):
     entity_index = {}
     seen_labels = {}
     for raw_dir in directories:
-        check = verify_bundle(raw_dir)
+        check = verify_bundle(raw_dir, verify_key=verify_key)
         if not check['valid']:
             raise ValueError('Invalid or tampered bundle: '+str(raw_dir))
         root = pathlib.Path(raw_dir)
@@ -346,6 +346,8 @@ def merge_bundles(directories):
             'bundle': str(root),
             'generated_utc': manifest.get('generated_utc', 'time unavailable'),
             'demo': bool(manifest.get('demo')),
+            'signed': bool(check.get('signed')),
+            'signature_verified': check.get('signature_verified'),
             'cases': len(snap.get('cases', [])),
             'review_items': len(snap.get('review_cases', [])),
             'responses': len(snap.get('responses', [])),
@@ -387,11 +389,19 @@ def merge_bundles(directories):
     }
 
 
+def merged_jsonl(report):
+    """Merged multi-host cases as SIEM-friendly newline-delimited JSON."""
+    import json
+    rows = [json.dumps({'schema': 'aegis-merged-case-v1', **c}, ensure_ascii=False) for c in report.get('cases', [])]
+    return ('\n'.join(rows) + '\n') if rows else ''
+
+
 def merged_markdown(report):
     out = ['# AEGIS multi-host bundle summary', '', f"> {report['scope']}", '',
-           f"## Hosts ({report['host_count']})", '', '| Host | Exported UTC | Cases | Review items | Receipts |', '| --- | --- | --- | --- | --- |']
+           f"## Hosts ({report['host_count']})", '', '| Host | Exported UTC | Signed | Cases | Review items | Receipts |', '| --- | --- | --- | --- | --- | --- |']
     for h in report['hosts']:
-        out.append(f"| {clean(h['host'])} | {clean(h['generated_utc'])} | {h['cases']} | {h['review_items']} | {h['responses']} |")
+        sig = 'verified' if h.get('signature_verified') is True else ('signed (unverified)' if h.get('signed') else 'no')
+        out.append(f"| {clean(h['host'])} | {clean(h['generated_utc'])} | {sig} | {h['cases']} | {h['review_items']} | {h['responses']} |")
     shared = report.get('shared_entities', [])
     out += ['', f'## Shared entities across hosts ({len(shared)})', '']
     if not shared:

@@ -2,9 +2,11 @@
 """Read-only local AEGIS diagnostics. No network calls or raw log output."""
 import argparse
 import json
+import os
 import pathlib
 import re
 import sqlite3
+import stat
 import time
 
 import agent
@@ -31,8 +33,21 @@ def diagnose(config_path,model_path,database_path,now=None,config_only=False):
         auth_mode=ai_worker.model_auth(model)
         ai_worker.limits(model)
         model_db=ai_worker.model_database(model)
+        token_issue=None
+        if auth_mode=='bearer_file':
+            try:
+                tinfo=os.lstat(model['token_file'])
+                if not stat.S_ISREG(tinfo.st_mode) or tinfo.st_size>4096 or tinfo.st_mode&0o027:
+                    token_issue='Bearer token file has unsafe type, size or permissions (expected regular file, mode 0600/0640).'
+            except FileNotFoundError:
+                if not config_only:
+                    token_issue='Bearer token file is missing; model assessments will fail until provisioned.'
+            except OSError:
+                token_issue='Bearer token file metadata could not be verified.'
         if config is not None and pathlib.PurePosixPath(model_db)!=pathlib.PurePosixPath(config['data_dir'])/'incidents.db':
             add('Model configuration','WARN','Model and collector database paths differ; assessments will not follow the collector.')
+        elif token_issue is not None:
+            add('Model configuration','WARN',f'Configured ({auth_mode}): {token_issue}')
         else:add('Model configuration','OK',f'Configured ({auth_mode}); connectivity and model access were not tested.')
     except FileNotFoundError:
         add('Model configuration','WARN','Not configured; collection can continue without model assessments.')
@@ -44,7 +59,7 @@ def diagnose(config_path,model_path,database_path,now=None,config_only=False):
         uri=pathlib.Path(database_path).resolve().as_uri()+'?mode=ro'
         with sqlite3.connect(uri,uri=True,timeout=2) as db:
             db.execute('PRAGMA query_only=ON')
-            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload','audit_parse_error','journal_parse_error','journal_loss_ack_ssh','journal_loss_ack_journal_context')")}
+            states={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state WHERE key IN ('heartbeat','sensor_health','model_health','response_worker','storage_health','correlation_overload','audit_parse_error','audit_parse_ack','journal_parse_error','journal_loss_ack_ssh','journal_loss_ack_journal_context')")}
             try:
                 review_count=db.execute("SELECT count(*) FROM cases WHERE status IN ('analysis_error','defense_error','review_required')").fetchone()[0]
             except sqlite3.OperationalError:
@@ -101,7 +116,11 @@ def diagnose(config_path,model_path,database_path,now=None,config_only=False):
             else:add('Storage','UNKNOWN','Storage health state invalid.')
         if states.get('correlation_overload'):
             add('Case enrollment','WARN','Historical case enrollment refusal recorded; inspect queue and retention.')
-        parse_sources=[label for key,label in (('audit_parse_error','audit'),('journal_parse_error','journal')) if isinstance(states.get(key),dict) and states.get(key)]
+        parse_sources=[]
+        if monitoring.audit_parse_counts(states.get('audit_parse_error'),states.get('audit_parse_ack'))[2]:
+            parse_sources.append('audit')
+        if isinstance(states.get('journal_parse_error'),dict) and states.get('journal_parse_error'):
+            parse_sources.append('journal')
         if parse_sources:
             add('Parse errors','WARN','Collector parse errors recorded ('+', '.join(parse_sources)+'); inspect collector health.')
         if isinstance(review_count,int) and review_count>0:

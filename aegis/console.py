@@ -530,6 +530,7 @@ def help_lines(width):
                       ('f  o','in event detail: filter cases by the event subject / open the latest loaded case naming it'),
                       ('Backspace','return to the previous view and selection after drilling down with Enter, R, [, ], f or o'),('x  y','cases: pin the selected case to the top (this session only) / ask the terminal to copy the selected id, entity or subject'),('T','timeline: the evidence of every loaded case on one time axis'),('s','cases: cycle sort (recent, severity, evidence) · entities: cycle type'),('b  m','toggle the terminal bell for new findings / mouse: wheel scrolls, a click switches tab or selects a row, a second click opens it'),('c  C','show what changed since the console opened / take a new baseline now'),('r','rotate through the views automatically (wall display); any view key keeps rotating'),
                       ('/','filter events, cases, entities, responses, review and queue by text; Enter applies, Esc clears'),('f','cycle severity filter (events, cases, entities): all → suspicious and above → errors only'),
+                      ('S','cycle case status filter (all → defended → review_required → ...); Esc clears'),
                       ('t','cycle color theme: '+', '.join(THEME_NAMES)),('space','pause the display (collection and response continue)'),('?','toggle this help'),('q','quit the console; services keep running')):
         rows+=wrap_parts([(' '+keys+' ','key'),('  '+text,'neutral')],width,indent=19)
     rows+=[Line(' '*width),seg([('▍','accent'),('LEGEND','heading')],width)]
@@ -876,13 +877,15 @@ def main():
             print('BUNDLE INVALID: '+'; '.join(problems))
         raise SystemExit(0 if report_data['valid'] else 1)
     if args.merge_bundles:
-        from report_export import merge_bundles,merged_markdown
-        try:merged=merge_bundles(args.merge_bundles)
+        from report_export import merge_bundles,merged_jsonl,merged_markdown
+        try:merged=merge_bundles(args.merge_bundles,verify_key=args.verify_key)
         except (OSError,ValueError) as exc:raise SystemExit(str(exc))
         if args.export_report:
             write_private(args.export_report,merged_markdown(merged),quiet=args.json)
+        if args.export_jsonl:
+            write_private(args.export_jsonl,merged_jsonl(merged),quiet=args.json)
         if args.json:print(json.dumps(merged,indent=2))
-        elif not args.export_report:print(merged_markdown(merged))
+        elif not args.export_report and not args.export_jsonl:print(merged_markdown(merged))
         return
     def load(selected=None):
         if args.demo:
@@ -1175,6 +1178,10 @@ def main():
                 if key==b't':theme=THEME_NAMES[(THEME_NAMES.index(theme)+1)%len(THEME_NAMES)]
                 if key==b'/':prompt=query;overlay=False
                 if key==b'f' and not overlay:severity=SEVERITIES[(SEVERITIES.index(severity)+1)%len(SEVERITIES)];offset=0
+                if key==b'S' and not overlay:
+                    statuses=(None,)+CASE_STATUSES
+                    status_filter=statuses[(statuses.index(status_filter)+1)%len(statuses)] if status_filter in statuses else statuses[1]
+                    cursor=0;offset=0;toast='status '+(status_filter or 'all');toast_until=time.monotonic()+3
                 if key in (b'1',b'2',b'3',b'4',b'5',b'6',b'7',b'8',b'9',b'0'):mode=modes[(int(key)-1)%10];offset=0;cursor=0;overlay=False
                 if key==b'b':bell=not bell;toast='bell '+('on' if bell else 'off');toast_until=time.monotonic()+3
                 if key==b'm':mouse=not mouse;set_mouse(mouse);toast='mouse '+('on' if mouse else 'off');toast_until=time.monotonic()+3

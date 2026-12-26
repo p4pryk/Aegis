@@ -139,3 +139,32 @@ class Doctor(unittest.TestCase):
         self.assertEqual(model_check['status'],'OK')
         self.assertIn('bearer_file',model_check['detail'])
         self.assertNotIn('SECRET_TOKEN_PATH',json.dumps(res))
+
+    def test_audit_parse_ack_clears_warning_and_bearer_token_file_safety_checks(self):
+        # Unacknowledged audit parse error triggers Parse errors WARN; matching ack clears it, newer count re-opens it.
+        self.put('audit_parse_error',{'time':self.now,'count':2})
+        self.assertIn('Parse errors',{c['name'] for c in self.run_doctor()['checks']})
+        self.put('audit_parse_ack',{'time':self.now,'count':2})
+        cleared=self.run_doctor()
+        self.assertTrue(cleared['healthy'])
+        self.assertNotIn('Parse errors',{c['name'] for c in cleared['checks']})
+        self.put('audit_parse_error',{'time':self.now,'count':3})
+        self.assertIn('Parse errors',{c['name'] for c in self.run_doctor()['checks']})
+        # Existing world-readable bearer_file triggers WARN without leaking the file path.
+        secret_file=self.root/'SECRET_BEARER_TOKEN'
+        secret_file.write_text('tok-123\n');secret_file.chmod(0o644)
+        self.model.write_text(json.dumps({'endpoint':'https://example.invalid','deployment':'m','auth_mode':'bearer_file','token_file':str(secret_file)}))
+        bad_perm=doctor.diagnose(self.config,self.model,self.db,self.now,config_only=True)
+        mc=next(c for c in bad_perm['checks'] if c['name']=='Model configuration')
+        self.assertEqual(mc['status'],'WARN');self.assertIn('unsafe',mc['detail'])
+        self.assertNotIn('SECRET_BEARER_TOKEN',json.dumps(bad_perm))
+        # Tightening permissions to 0600 restores OK.
+        secret_file.chmod(0o600)
+        ok_perm=doctor.diagnose(self.config,self.model,self.db,self.now,config_only=True)
+        self.assertEqual(next(c for c in ok_perm['checks'] if c['name']=='Model configuration')['status'],'OK')
+        # Missing bearer_file in full mode (not config_only) warns without leaking path.
+        secret_file.unlink()
+        missing=self.run_doctor()
+        mc_missing=next(c for c in missing['checks'] if c['name']=='Model configuration')
+        self.assertEqual(mc_missing['status'],'WARN');self.assertIn('missing',mc_missing['detail'])
+        self.assertNotIn('SECRET_BEARER_TOKEN',json.dumps(missing))

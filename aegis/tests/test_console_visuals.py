@@ -1062,4 +1062,65 @@ class ConsoleVisuals(unittest.TestCase):
             self.assertEqual(missing_sig.returncode,1)
             self.assertFalse(json.loads(missing_sig.stdout)['valid'])
 
+    def test_merge_bundles_verify_key_jsonl_and_live_status_cycle(self):
+        import os,pty,re,select,shutil,time
+        script=str(pathlib.Path(console.__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder)
+            if shutil.which('openssl'):
+                priv=root/'fleet.key';pub=root/'fleet.pub'
+                subprocess.run(['openssl','genpkey','-algorithm','ED25519','-out',str(priv)],check=True,capture_output=True)
+                priv.chmod(0o600)
+                subprocess.run(['openssl','pkey','-in',str(priv),'-pubout','-out',str(pub)],check=True,capture_output=True)
+                b1=root/'web-01';b2=root/'db-01';b3=root/'unsigned-01'
+                for b in (b1,b2):
+                    r=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(b),'--sign-key',str(priv),'--width','110','--height','30'],capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr)
+                r3=subprocess.run([sys.executable,script,'--demo','--export-bundle',str(b3),'--width','110','--height','30'],capture_output=True,text=True)
+                self.assertEqual(r3.returncode,0,r3.stderr)
+                out_jsonl=root/'merged.jsonl';out_md=root/'merged.md'
+                ok=subprocess.run([sys.executable,script,'--merge-bundles',str(b1),str(b2),'--verify-key',str(pub),'--export-jsonl',str(out_jsonl),'--export-report',str(out_md),'--json'],capture_output=True,text=True)
+                self.assertEqual(ok.returncode,0,ok.stderr)
+                payload=json.loads(ok.stdout)
+                self.assertTrue(all(h['signed'] and h['signature_verified'] for h in payload['hosts']))
+                self.assertIn('| verified |',out_md.read_text())
+                self.assertEqual(out_jsonl.stat().st_mode&0o777,0o600)
+                recs=[json.loads(line) for line in out_jsonl.read_text().splitlines() if line.strip()]
+                self.assertTrue(recs)
+                self.assertTrue(all(rec['schema']=='aegis-merged-case-v1' and rec['host'] in ('web-01','db-01') for rec in recs))
+                # Mixing an unsigned bundle fails closed when --verify-key is provided.
+                bad=subprocess.run([sys.executable,script,'--merge-bundles',str(b1),str(b3),'--verify-key',str(pub)],capture_output=True,text=True)
+                self.assertNotEqual(bad.returncode,0);self.assertIn('Invalid or tampered bundle',bad.stderr)
+        # Live PTY: Cases (3) -> Shift+S cycles status filter to 'defended', Esc clears it.
+        ansi=re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]')
+        master,slave=pty.openpty()
+        try:
+            proc=subprocess.Popen([sys.executable,script,'--demo','--width','110','--height','30'],stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+            os.close(slave);slave=-1
+            def drain(wait=0.35):
+                chunks=[];deadline=time.monotonic()+wait
+                while time.monotonic()<deadline:
+                    ready,_,_=select.select([master],[],[],max(0.02,deadline-time.monotonic()))
+                    if not ready:break
+                    try:data=os.read(master,65536)
+                    except OSError:break
+                    if not data:break
+                    chunks.append(data)
+                return b''.join(chunks)
+            def send(keys,wait=0.35):
+                os.write(master,keys);return drain(wait)
+            drain(0.6)
+            send(b'3')
+            out=ansi.sub(b'',send(b'S'))
+            self.assertIn(('status '+console.CASE_STATUSES[0]).encode(),out)
+            send(b'\x1b');send(b'q',wait=0.4)
+            deadline=time.monotonic()+5
+            while proc.poll() is None and time.monotonic()<deadline:drain(0.1)
+            _,errors=proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode,0);self.assertEqual(errors,b'')
+        finally:
+            if 'proc' in locals() and proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+            if slave>=0:os.close(slave)
+            os.close(master)
+
 if __name__=='__main__':unittest.main()

@@ -128,6 +128,7 @@ Yellow marks suspicious activity or uncertainty, red marks errors and review ite
 | `n` `p` | Select the next or previous incident in the chain view, or next/previous case lane in the timeline. |
 | `/` | Filter Events, Cases, Entities, Responses, Review and Queue by text (`Enter` applies, `Esc` clears). |
 | `f` | Cycle the severity filter (Events, Cases, Entities): all, suspicious and above, errors only. |
+| `S` | Cycle the case status filter (Overview, Cases) through recorded case statuses (`collecting`, `awaiting_analysis`, `recognized`, `defended`, `observing`, `review_required`, `analysis_error`, `defense_error`, `insufficient_evidence`, `authorized`, `superseded`, `review_closed`; `Esc` clears). |
 | `t` | Cycle the color theme: `aegis`, `ember`, `matrix`, `mono`. |
 | `c`, `C` | Show what changed since the console opened (or since the `--compare` snapshot) / take a new baseline now. |
 | `r` | Rotate through the views automatically, for a wall display; `--rotate SECONDS` sets the interval (default 10, minimum 3). |
@@ -147,7 +148,7 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--entities` | Open the entity pivot; with `--snapshot`, print the full table. |
 | `--filter TEXT` | Apply an initial text filter to Events, Cases, Entities, Responses, Review, Queue, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
 | `--severity warning\|critical` | Apply a severity filter (`warning` for suspicious and above, `critical` for errors only) to Events, Cases, Entities, `--snapshot`, `--export-cases`, `--export-entities` and `--export-html`. |
-| `--status STATUS` | Filter Cases (`3`), `--snapshot`, `--export-cases`, `--export-jsonl`, `--export-html` and `--export-bundle` to one exact recorded status (`defended`, `review_required`, `suspicious`, `insufficient_evidence`, `benign`, `model_error`, `pending`, `analyzing`). |
+| `--status STATUS` | Filter Cases (`3`), `--snapshot`, `--export-cases`, `--export-jsonl`, `--export-html` and `--export-bundle` to one exact recorded status (`collecting`, `awaiting_analysis`, `recognized`, `defended`, `observing`, `review_required`, `analysis_error`, `defense_error`, `insufficient_evidence`, `authorized`, `superseded`, `review_closed`). |
 | `--sort recent\|severity\|evidence` | Set the sort order for Cases (`3`), `--snapshot` and `--export-cases`. |
 | `--entity-type TYPE` | Filter Entities (`0`), `--snapshot --entities` and `--export-entities` to one type (`address`, `account`, `path`, `service`, `application`). |
 | `--bell`, `--mouse` | Start with the bell or mouse support enabled. |
@@ -166,7 +167,7 @@ The text filter also matches case summaries and the addresses, accounts, paths, 
 | `--export-report FILE` | Write a Markdown incident report and exit: agent state (including storage, queue, review and audit stream-gap counts), collectors, every loaded case with its evidence chain, response receipts and recurring entities. With `--case ID`, only that case (including loaded `review_cases`). |
 | `--export-bundle DIR` | Create a new owner-only directory (`0700`, refusing existing paths/symlinks) containing a complete offline incident handoff package (`snapshot.json`, `report.md`, `cases.csv`, `entities.csv`, `console.html`, plus `manifest.json` with SHA-256 checksums and filter metadata; all files `0600`) and exit. Add `--sign-key FILE` (PEM private key, mode `0600`/`0640`) to sign `manifest.json` into `manifest.sig` via `openssl`. |
 | `--verify-bundle DIR` | Verify an exported incident handoff bundle offline against its `manifest.json` (checking file sizes, SHA-256 digests, missing files and unexpected extra files; supports `--json`), exiting `0` if intact or `1` otherwise. Add `--verify-key FILE` (PEM public key) to cryptographically verify `manifest.sig` via `openssl`. |
-| `--merge-bundles DIR [DIR ...]` | Verify and correlate 1–32 exported host bundles offline, surfacing shared entities across hosts (context only) and combined cases (supports `--json` and `--export-report FILE`). |
+| `--merge-bundles DIR [DIR ...]` | Verify and correlate 1–32 exported host bundles offline, surfacing shared entities across hosts (context only) and combined cases (supports `--verify-key FILE`, `--json`, `--export-report FILE` and `--export-jsonl FILE`). |
 | `--save-snapshot FILE` | Write the loaded snapshot as JSON and exit; view it later, on any machine, with `--data-file FILE`. A saved file is shown as it was recorded: agent and collector liveness are judged at the moment the snapshot was taken, and the footer says `saved snapshot` with that time. Fields that do not have the expected shape (a damaged or hand-edited file) are dropped and shown as missing data; nothing is repaired or inferred. |
 
 ```bash
@@ -610,6 +611,14 @@ Health is sampled every five seconds; the kernel audit status probe runs every 3
 `aegis/live-source-health-tests.py` briefly suspends/resumes collectors and core and stops/restarts the training broker on the isolated VM, preserving evidence. It saves source-only snapshots for visual checks and restores running components in cleanup.
 
 ## Change log
+
+### 2026-12-26 — Doctor ack/token hardening, signed multi-host correlation, interactive status cycling and storage diagnostics
+
+- Fix `doctor.py` to honor `audit_parse_ack` via `monitoring.audit_parse_counts()` so reviewed audit parse gaps clear consistently with `source_states()` while newer gaps immediately re-open the warning, and validate existing `bearer_file` token metadata (regular file, non-symlink, `<=4096` B, mode `0600`/`0640`, plus missing-file warning outside `--config-only`) without disclosing secret paths or contents.
+- Extend `console.py --merge-bundles` and `report_export.merge_bundles()` with `--verify-key FILE` (fail-closed cryptographic signature verification across all merged bundles, reporting per-host signature status in JSON and Markdown) and `--export-jsonl FILE` (SIEM-friendly `aegis-merged-case-v1` NDJSON output, mode `0600`).
+- Add interactive `S` (`Shift+S`) case-status filter cycling in the live console TUI (matching `--status`, cleared with `Esc`, documented in `?` help).
+- Add read-only `maintenance.py --storage-status [--json]` (`storage_summary()`) reporting SQLite used/total/freelist bytes, case status distribution, observation count, oldest/newest case timestamps and recorded `storage_health`.
+- Validated offline only: **509 unit tests** pass (9 root/Linux-only skips), plus `python3 -m compileall -q aegis`, `bash -n aegis/*.sh`, and offline CLI smoke checks (`--status defended --export-jsonl`, Ed25519 `--export-bundle --sign-key`, `--verify-bundle --verify-key`, `--merge-bundles --verify-key --export-jsonl`, `doctor.py --config-only`, `doctor.py --diff-defaults`). Not exercised on a live VM; the `live-*` suites were not run.
 
 ### 2026-12-22 — MySQL/MariaDB & Redis adapters, OpenSSL bundle signing, case status filter, provider-agnostic AI auth, SIEM NDJSON export, multi-host correlation and config diff
 

@@ -291,10 +291,47 @@ def journal_gap_history(database):
     finally:db.close()
 
 
+def storage_summary(database):
+    """Read-only SQLite storage, retention pressure and case status distribution summary."""
+    db=sqlite3.connect(pathlib.Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)
+    try:
+        db.execute('PRAGMA query_only=ON')
+        sizes=storage(db)
+        sizes['freelist_bytes']=max(0,sizes['database_bytes']-sizes['database_used_bytes'])
+        tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        cases_by_status={};oldest=None;newest=None;cases_total=0
+        if 'cases' in tables:
+            for status,count in db.execute('SELECT status, count(*) FROM cases GROUP BY status ORDER BY status'):
+                cases_by_status[str(status)]=int(count)
+                cases_total+=int(count)
+            bounds=db.execute('SELECT min(updated_at), max(updated_at) FROM cases').fetchone()
+            if bounds:oldest,newest=bounds[0],bounds[1]
+        observations_total=int(db.execute('SELECT count(*) FROM observations').fetchone()[0]) if 'observations' in tables else 0
+        health=None
+        if 'state' in tables:
+            row=db.execute("SELECT value FROM state WHERE key='storage_health'").fetchone()
+            if row and row[0]:
+                try:
+                    parsed=json.loads(row[0])
+                    if isinstance(parsed,dict):health=parsed
+                except (ValueError,TypeError):pass
+        return {
+            **sizes,
+            'cases_total':cases_total,
+            'cases_by_status':cases_by_status,
+            'observations_total':observations_total,
+            'oldest_case_at':oldest,
+            'newest_case_at':newest,
+            'storage_health':health,
+            'scope':'Read-only local SQLite storage and retention summary; does not modify the database or run vacuum.',
+        }
+    finally:db.close()
+
+
 if __name__ == '__main__':
-    parser=argparse.ArgumentParser(description='Export a case, list/record reviews, or inspect audit/journal gap history')
+    parser=argparse.ArgumentParser(description='Export a case, list/record reviews, or inspect storage and audit/journal gap history')
     parser.add_argument('case_id',nargs='?');parser.add_argument('--output')
-    parser.add_argument('--list-reviews',action='store_true');parser.add_argument('--json',action='store_true')
+    parser.add_argument('--list-reviews',action='store_true');parser.add_argument('--storage-status',action='store_true');parser.add_argument('--json',action='store_true')
     parser.add_argument('--resolve-review',action='store_true');parser.add_argument('--version',type=int);parser.add_argument('--reason')
     parser.add_argument('--ack-audit-parse',type=int,metavar='COUNT');parser.add_argument('--audit-gap-history',action='store_true')
     parser.add_argument('--ack-journal-gap',choices=('ssh','journal_context'),metavar='SOURCE');parser.add_argument('--journal-gap-history',action='store_true')
@@ -304,7 +341,19 @@ if __name__ == '__main__':
     args=parser.parse_args()
     stream_requested=args.ack_audit_stream is not None or args.spool_identity is not None or args.audit_stream_history
     journal_requested=args.ack_journal_gap is not None or args.journal_gap_history
-    if not stream_requested and not journal_requested and args.list_reviews and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    if not stream_requested and not journal_requested and args.storage_status and not args.list_reviews and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+        info=storage_summary(args.database)
+        if args.json:print(json.dumps(info,indent=2))
+        else:
+            print('AEGIS / LOCAL STORAGE STATUS')
+            print(f"Database: {info['database_used_bytes']} used / {info['database_bytes']} total bytes (freelist: {info['freelist_bytes']} bytes)")
+            print(f"Cases: {info['cases_total']} · Observations: {info['observations_total']}")
+            if info['cases_by_status']:
+                print('By status: '+', '.join(f'{k}={v}' for k,v in info['cases_by_status'].items()))
+            if isinstance(info.get('storage_health'),dict) and isinstance(info['storage_health'].get('pressure'),bool):
+                print('Pressure: '+('YES' if info['storage_health']['pressure'] else 'no'))
+            print(info['scope'])
+    elif not stream_requested and not journal_requested and not args.storage_status and args.list_reviews and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
         items=list_reviews(args.database)
         if args.json:print(json.dumps(items,indent=2))
         elif not items:print('No cases currently require review.')
@@ -313,20 +362,20 @@ if __name__ == '__main__':
                 blocked=' [PENDING RESPONSE]' if item['pending_response'] else ''
                 extra=' — '+item['reason'] if item['reason'] else ''
                 print(f"{item['id']} v{item['version']} [{item['status'].upper()}] {item['kind']} ({item['subject']}){blocked}{extra}")
-    elif not stream_requested and not journal_requested and not args.list_reviews and args.resolve_review and args.case_id and not args.output and args.version is not None and args.reason and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not stream_requested and not journal_requested and not args.storage_status and not args.list_reviews and args.resolve_review and args.case_id and not args.output and args.version is not None and args.reason and args.ack_audit_parse is None and not args.audit_gap_history:
         resolve_review(args.database,args.case_id,args.version,args.reason);print('Review recorded; no response or rollback was performed.')
-    elif not stream_requested and not journal_requested and not args.list_reviews and args.output and args.case_id and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not stream_requested and not journal_requested and not args.storage_status and not args.list_reviews and args.output and args.case_id and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
         export_case(args.database,args.case_id,args.output)
-    elif not stream_requested and not journal_requested and not args.list_reviews and args.ack_audit_parse is not None and args.reason and not args.case_id and not args.output and not args.resolve_review and args.version is None and not args.audit_gap_history:
+    elif not stream_requested and not journal_requested and not args.storage_status and not args.list_reviews and args.ack_audit_parse is not None and args.reason and not args.case_id and not args.output and not args.resolve_review and args.version is None and not args.audit_gap_history:
         acknowledge_audit_parse(args.database,args.ack_audit_parse,args.reason);print('Audit gap review recorded; lost records were not recovered.')
-    elif not stream_requested and not journal_requested and not args.list_reviews and args.audit_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None:
+    elif not stream_requested and not journal_requested and not args.storage_status and not args.list_reviews and args.audit_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None:
         print(json.dumps(audit_gap_history(args.database),indent=2))
-    elif not stream_requested and not args.list_reviews and args.ack_journal_gap and args.reason and not args.journal_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not stream_requested and not args.storage_status and not args.list_reviews and args.ack_journal_gap and args.reason and not args.journal_gap_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
         acknowledge_journal_gap(args.database,args.ack_journal_gap,args.reason);print('Journal gap review recorded; lost records were not recovered.')
-    elif not stream_requested and not args.list_reviews and args.journal_gap_history and not args.ack_journal_gap and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not stream_requested and not args.storage_status and not args.list_reviews and args.journal_gap_history and not args.ack_journal_gap and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.reason is None and args.ack_audit_parse is None and not args.audit_gap_history:
         print(json.dumps(journal_gap_history(args.database),indent=2))
-    elif not journal_requested and not args.list_reviews and args.ack_audit_stream is not None and args.spool_identity and args.reason and not args.audit_stream_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not journal_requested and not args.storage_status and not args.list_reviews and args.ack_audit_stream is not None and args.spool_identity and args.reason and not args.audit_stream_history and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
         acknowledge_audit_stream(args.spool_database,args.spool_identity,args.ack_audit_stream,args.reason);print('Audit stream gap review recorded; lost records were not recovered.')
-    elif not journal_requested and not args.list_reviews and args.audit_stream_history and args.ack_audit_stream is None and args.spool_identity is None and args.reason is None and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
+    elif not journal_requested and not args.storage_status and not args.list_reviews and args.audit_stream_history and args.ack_audit_stream is None and args.spool_identity is None and args.reason is None and not args.case_id and not args.output and not args.resolve_review and args.version is None and args.ack_audit_parse is None and not args.audit_gap_history:
         print(json.dumps(audit_stream_history(args.spool_database),indent=2))
-    else:parser.error('Choose one export, review or audit/journal-gap operation; run --help for options')
+    else:parser.error('Choose one export, storage-status, review or audit/journal-gap operation; run --help for options')

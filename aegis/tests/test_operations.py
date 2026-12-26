@@ -442,6 +442,28 @@ class Operations(unittest.TestCase):
         self.assertEqual(monitoring.journal_gap_status({'cursor_gap_at':1234.5,'invalid_records':2,'dropped_events':2},ack),(True,True))
         self.assertEqual(monitoring.journal_gap_status({'cursor_gap_at':1300.0,'invalid_records':2,'dropped_events':1},ack),(True,True))
 
+    def test_storage_summary_is_read_only_and_reports_case_distribution(self):
+        import subprocess,sys
+        self.case('c1','defended');self.case('c2','review_required')
+        self.store.state('storage_health',{'pressure':False,'free_disk_bytes':1024*1024*1024})
+        self.store.db.commit()
+        before=pathlib.Path(self.store.path).read_bytes()
+        info=maintenance.storage_summary(self.store.path)
+        self.assertEqual(pathlib.Path(self.store.path).read_bytes(),before)
+        self.assertGreater(info['database_bytes'],0)
+        self.assertEqual(info['cases_total'],2)
+        self.assertEqual(info['cases_by_status'],{'defended':1,'review_required':1})
+        self.assertFalse(info['storage_health']['pressure'])
+        script=str(pathlib.Path(maintenance.__file__))
+        cli=subprocess.run([sys.executable,script,'--storage-status','--json','--database',str(self.store.path)],capture_output=True,text=True)
+        self.assertEqual(cli.returncode,0,cli.stderr)
+        parsed=json.loads(cli.stdout)
+        self.assertEqual(parsed['cases_total'],2)
+        text_cli=subprocess.run([sys.executable,script,'--storage-status','--database',str(self.store.path)],capture_output=True,text=True)
+        self.assertEqual(text_cli.returncode,0,text_cli.stderr)
+        self.assertIn('AEGIS / LOCAL STORAGE STATUS',text_cli.stdout)
+        self.assertIn('defended=1',text_cli.stdout)
+
 
 class AsyncEnrollment(unittest.TestCase):
     setUp=fixtures.Correlation.setUp
